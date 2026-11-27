@@ -34,6 +34,26 @@ from .vocab_manifold_muon import (
     RiemannianSphereTangentSNROptimizer,
     project_rows_to_rms_sphere_,
 )
+from .compiled_batched_polar_express import (
+    CompiledBatchedStiefelMuon,
+    FatQuantumOptConfig,
+    FatQuantumParameterPartition,
+    build_fat_quantum_optimizers,
+    compiled_complex_polar_express_batched,
+    compiled_real_polar_express_batched,
+    partition_fat_quantum_parameters,
+    wrap_fat_quantum_phases_,
+)
+from .wave96_optimizers import (
+    WAVE96_ADAM_POVM_LR,
+    WAVE96_ADAM_SCALAR_LR,
+    WAVE96_REAL_MUON_MIN_DIM,
+    Wave96CompiledBatchedStiefelMuon,
+    Wave96OptConfig,
+    build_wave96_optimizers,
+    partition_wave96_parameters,
+    wrap_wave96_phases_,
+)
 
 __all__ = [
     "DEFAULT_BATCH_GRAM_MUON_LR",
@@ -64,6 +84,22 @@ __all__ = [
     "branch_wsd_cooldown_multiplier",
     "ProgressiveSequenceCurriculum",
     "TailWeightAverager",
+    "CompiledBatchedStiefelMuon",
+    "FatQuantumOptConfig",
+    "FatQuantumParameterPartition",
+    "build_fat_quantum_optimizers",
+    "compiled_complex_polar_express_batched",
+    "compiled_real_polar_express_batched",
+    "partition_fat_quantum_parameters",
+    "wrap_fat_quantum_phases_",
+    "WAVE96_ADAM_POVM_LR",
+    "WAVE96_ADAM_SCALAR_LR",
+    "WAVE96_REAL_MUON_MIN_DIM",
+    "Wave96CompiledBatchedStiefelMuon",
+    "Wave96OptConfig",
+    "build_wave96_optimizers",
+    "partition_wave96_parameters",
+    "wrap_wave96_phases_",
 ]
 
 

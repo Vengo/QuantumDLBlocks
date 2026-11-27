@@ -49,6 +49,12 @@ from qdlblocks.benchmarks.variable_rank_cholesky_vacuum_lab import (
     build_variable_rank_cholesky_optimizers,
     evaluate_variable_rank_cholesky_model,
 )
+from qdlblocks.layers.qubit_h3_upgrades import (
+    clean_zipf_current_log_priors,
+    clean_zipf_update_batch_,
+    legacy_zipf_current_log_priors,
+    legacy_zipf_update_batch_,
+)
 from qdlblocks.layers.quantum_statmech_channels import QuantumMomentumScheduleMode, compute_riemannian_momentum_beta
 from qdlblocks.models.modular_quantum_statmech_gpt import ModularRiemannianStiefelKrausMuon
 from qdlblocks.optim.vocab_manifold_muon import BatchSubspaceTikhonovGramMuon
@@ -155,13 +161,21 @@ def build_zero_data_bpe_rank_zipf_prior(
 class OnlineCausalZipfTracker(nn.Module):
     r"""Online training-stream EMA unigram & `(b_hi, b_lo)` tracker using zero offline pre-scan tokens."""
 
-    def __init__(self, vocab_size: int, enable_online_ema: bool = True) -> None:
+    def __init__(
+        self,
+        vocab_size: int,
+        enable_online_ema: bool = True,
+        clean_ema_zero_peek: bool = False,
+        valid_vocab_size: int = RAW_GPT2_VOCAB_SIZE,
+        zipf_handoff_pseudocount: float = 0.0,
+    ) -> None:
         super().__init__()
-        self.vocab_size = int(vocab_size)
-        self.enable_online_ema = bool(enable_online_ema)
+        self.vocab_size, self.enable_online_ema = int(vocab_size), bool(enable_online_ema)
+        self.zipf_handoff_pseudocount = max(0.0, float(zipf_handoff_pseudocount))
+        self.clean_ema_zero_peek = bool(clean_ema_zero_peek or self.zipf_handoff_pseudocount > 0.0)
+        self.valid_vocab_size = min(int(valid_vocab_size), self.vocab_size)
         log_p_tok, log_p_hi, _ = build_zero_data_bpe_rank_zipf_prior(vocab_size)
-        p_zipf = torch.exp(log_p_tok)
-        p_hi_zipf = torch.exp(log_p_hi)
+        p_zipf, p_hi_zipf = torch.exp(log_p_tok), torch.exp(log_p_hi)
 
         b_hi_vocab, _ = decompose_token_uint16_byte_pair(torch.arange(vocab_size))
         self.register_buffer("b_hi_vocab", b_hi_vocab)
@@ -169,8 +183,13 @@ class OnlineCausalZipfTracker(nn.Module):
         self.register_buffer("p_zipf", p_zipf)
         self.register_buffer("log_p_hi_zipf", log_p_hi)
         self.register_buffer("p_hi_zipf", p_hi_zipf)
-        self.register_buffer("ema_tok_counts", DEFAULT_ONLINE_EMA_PSEUDOCOUNT * p_zipf.clone())
-        self.register_buffer("ema_bhi_counts", (DEFAULT_ONLINE_EMA_PSEUDOCOUNT * 0.25) * p_hi_zipf.clone())
+        if self.clean_ema_zero_peek:
+            self.register_buffer("online_probs", torch.zeros((self.vocab_size,), dtype=torch.float32))
+            self.register_buffer("ema_tok_counts", torch.zeros((self.vocab_size,), dtype=torch.float32))
+            self.register_buffer("ema_bhi_counts", torch.zeros((NUM_HIGH_BYTE_BUCKETS,), dtype=torch.float32))
+        else:
+            self.register_buffer("ema_tok_counts", DEFAULT_ONLINE_EMA_PSEUDOCOUNT * p_zipf.clone())
+            self.register_buffer("ema_bhi_counts", (DEFAULT_ONLINE_EMA_PSEUDOCOUNT * 0.25) * p_hi_zipf.clone())
         self.register_buffer("batches_seen", torch.zeros((), dtype=torch.long))
 
     @torch.no_grad()
@@ -178,42 +197,25 @@ class OnlineCausalZipfTracker(nn.Module):
         """Update running token and `b_hi` counts strictly from the current training batch."""
         if not self.enable_online_ema:
             return
-        flat = idx_in.reshape(-1).to(torch.long)
-        tok_bc = torch.bincount(flat.clamp(0, self.vocab_size - 1), minlength=self.vocab_size).to(torch.float32)
-        b_hi = (flat >> 8).clamp(0, NUM_HIGH_BYTE_BUCKETS - 1)
-        bhi_bc = torch.bincount(b_hi, minlength=NUM_HIGH_BYTE_BUCKETS).to(torch.float32)
-
-        decay = float(DEFAULT_ONLINE_EMA_DECAY)
-        self.ema_tok_counts.mul_(decay).add_(tok_bc * (1.0 - decay))
-        self.ema_bhi_counts.mul_(decay).add_(bhi_bc * (1.0 - decay))
-        self.batches_seen.add_(1)
+        if self.clean_ema_zero_peek:
+            clean_zipf_update_batch_(self.online_probs, self.ema_bhi_counts, self.batches_seen, idx_in, self.valid_vocab_size)
+            return
+        legacy_zipf_update_batch_(
+            self.ema_tok_counts, self.ema_bhi_counts, self.batches_seen, idx_in, self.vocab_size, float(DEFAULT_ONLINE_EMA_DECAY)
+        )
 
     def current_log_priors(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(log_p_tok (V,), log_p_hi (197,))` combining online `(b_hi, token)` counts with analytical Zipf."""
         if not self.enable_online_ema or int(self.batches_seen.item()) == 0:
             return self.log_p_zipf, self.log_p_hi_zipf
-
-        n_valid = min(RAW_GPT2_VOCAB_SIZE, self.vocab_size)
-        p_hi_cur = self.ema_bhi_counts / self.ema_bhi_counts.sum().clamp_min(1e-6)
-        log_p_hi = torch.log(p_hi_cur.clamp_min(1e-8))
-
-        tok_c = self.ema_tok_counts[:n_valid]
-        p_tok_direct = tok_c / tok_c.sum().clamp_min(1e-6)
-
-        bhi_idx = self.b_hi_vocab[:n_valid]
-        bhi_sum_tok = torch.zeros((NUM_HIGH_BYTE_BUCKETS,), device=tok_c.device, dtype=torch.float32)
-        bhi_sum_tok.scatter_add_(0, bhi_idx, tok_c)
-        p_lo_given_hi = tok_c / bhi_sum_tok[bhi_idx].clamp_min(1e-6)
-        p_tok_hier = p_hi_cur[bhi_idx] * p_lo_given_hi
-
-        p_blend = 0.55 * p_tok_direct + 0.45 * p_tok_hier
-        log_valid = torch.log(p_blend.clamp_min(1e-9))
-        if self.vocab_size > n_valid:
-            pad_tail = torch.full((self.vocab_size - n_valid,), -18.0, device=tok_c.device, dtype=torch.float32)
-            log_full = torch.cat([log_valid, pad_tail], dim=0)
-        else:
-            log_full = log_valid
-        return F.log_softmax(log_full, dim=0), log_p_hi
+        if self.clean_ema_zero_peek:
+            k_val = self.zipf_handoff_pseudocount if self.zipf_handoff_pseudocount > 0.0 else 2.0
+            return clean_zipf_current_log_priors(
+                self.online_probs, self.ema_bhi_counts, self.log_p_zipf, self.log_p_hi_zipf, self.batches_seen, self.valid_vocab_size, k_val
+            )
+        return legacy_zipf_current_log_priors(
+            self.ema_tok_counts, self.ema_bhi_counts, self.b_hi_vocab, self.vocab_size, RAW_GPT2_VOCAB_SIZE
+        )
 
 
 class ZeroPPMIBytePairNGramProjector(nn.Module):
@@ -236,15 +238,7 @@ class ZeroPPMIBytePairNGramProjector(nn.Module):
         self.tok_bigram_sem = nn.Embedding(self.num_buckets, self.sem_dim)
         self.tok_bigram_id = nn.Embedding(self.num_buckets, self.id_dim)
 
-        for emb in (
-            self.bhi_unigram_sem,
-            self.bhi_unigram_id,
-            self.blo_unigram_sem,
-            self.bhi_bigram_sem,
-            self.blo_bigram_sem,
-            self.tok_bigram_sem,
-            self.tok_bigram_id,
-        ):
+        for emb in (self.bhi_unigram_sem, self.bhi_unigram_id, self.blo_unigram_sem, self.bhi_bigram_sem, self.blo_bigram_sem, self.tok_bigram_sem, self.tok_bigram_id):
             nn.init.zeros_(emb.weight)
 
         self.in_sem_scale = nn.Parameter(torch.tensor(0.28, dtype=torch.float32))

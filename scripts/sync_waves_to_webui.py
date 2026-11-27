@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path
 import sys
 import urllib.request
@@ -22,10 +23,15 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
+os.environ.setdefault("QDL_SLIM_SERVER", "1")
 
 from qdlblocks.benchmarks.db import DEFAULT_DB_PATH, BenchmarkSQLiteDB
-from qdlblocks.benchmarks.model_card import DEFAULT_LIVE_LOGS_DIR, DEFAULT_MODEL_CARDS_DIR
+from qdlblocks.benchmarks.db_unified import DEFAULT_MODULAR_DB_PATH, sync_modular_sqlite_db
+from qdlblocks.benchmarks.model_card import DEFAULT_DATA_DIR, DEFAULT_LIVE_LOGS_DIR, DEFAULT_MODEL_CARDS_DIR
 from qdlblocks.benchmarks.wave_ingestor import ingest_all_waves_and_verifications
+
+
+DEFAULT_RELOAD_TIMEOUT_SEC: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -33,24 +39,28 @@ class SyncWavesConfig:
     """CLI configuration for `scripts/sync_waves_to_webui.py`."""
 
     db_path: str = str(DEFAULT_DB_PATH)
-    cache_dir: str = str(REPO_ROOT / ".cache")
+    cache_dir: str = str(DEFAULT_DATA_DIR)
     live_logs_dir: str = str(DEFAULT_LIVE_LOGS_DIR)
     model_cards_dir: str = str(DEFAULT_MODEL_CARDS_DIR)
-    report_json: str = str(REPO_ROOT / ".cache" / "webui_wave_sync_report.json")
+    modular_db_path: str = str(DEFAULT_MODULAR_DB_PATH)
+    sync_modular: bool = True
+    report_json: str = str(DEFAULT_DATA_DIR / "webui_wave_sync_report.json")
     reload_url: str = "http://127.0.0.1:8765/api/reload"
     trigger_reload: bool = False
+    reload_timeout_s: float = DEFAULT_RELOAD_TIMEOUT_SEC
 
 
-def trigger_webui_reload(reload_url: str) -> dict[str, Any]:
-    """Send a `POST /api/reload` request to the running WebUI daemon, ignoring connection errors."""
+def trigger_webui_reload(reload_url: str, timeout_s: float = DEFAULT_RELOAD_TIMEOUT_SEC) -> dict[str, Any]:
+    """Send a `POST /api/reload` request to the running WebUI daemon, bypassing proxies."""
     req = urllib.request.Request(
         reload_url,
         data=b"{}",
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
+        with opener.open(req, timeout=max(1.0, float(timeout_s))) as resp:
             body = resp.read().decode("utf-8", errors="replace")
             return {"triggered": True, "status_code": int(resp.status), "response": body[:200]}
     except Exception as exc:
@@ -71,6 +81,7 @@ def format_catalog_summary_markdown(snapshot: dict[str, Any], sync_stats: dict[s
         return f"`{best['key']}` (`{float(best['best_val_ce']):.4f}` CE)"
 
     pareto_edu = [r["key"] for r in edu_cat if r.get("pareto_frontier")]
+    mod_stats = sync_stats.get("modular_sync") or {}
     lines = [
         "### WebUI Wave Sync Summary (`scripts/sync_waves_to_webui.py`)",
         "",
@@ -82,7 +93,7 @@ def format_catalog_summary_markdown(snapshot: dict[str, Any], sync_stats: dict[s
             f"`{sum(1 for r in main_cat if r.get('pareto_frontier'))}` | {_best_row_str(main_cat)} |"
         ),
         (
-            f"| `fineweb_edu_catalog` (`Waves 18–29`) | `{len(edu_cat)}` | "
+            f"| `fineweb_edu_catalog` (`Waves 18–39`) | `{len(edu_cat)}` | "
             f"`{sum(1 for r in edu_cat if r.get('completed'))}` | "
             f"`{len(pareto_edu)}` | {_best_row_str(edu_cat)} |"
         ),
@@ -92,15 +103,16 @@ def format_catalog_summary_markdown(snapshot: dict[str, Any], sync_stats: dict[s
             f"`{sum(1 for r in micro_cat if r.get('pareto_frontier'))}` | {_best_row_str(micro_cat)} |"
         ),
         "",
-        f"- **Ingested FineWeb-Edu (`W18–W29`)**: `{sync_stats.get('ingested_fineweb_edu_count', 0)}`",
+        f"- **Ingested FineWeb-Edu (`W18–W39`)**: `{sync_stats.get('ingested_fineweb_edu_count', 0)}`",
         f"- **Ingested Vision Ablations (`CIFAR-100` / `1,000-Class` / `ImageNet-1K`)**: `{sync_stats.get('ingested_vision_ablation_count', 0)}`",
+        f"- **Imported `quantum_dl_modular` Runs**: `{mod_stats.get('runs_imported', 0)}` (`{mod_stats.get('block_diagnostics_imported', 0)}` block diagnostics)",
         f"- **FineWeb-Edu Pareto Frontier Keys**: `{', '.join(pareto_edu[:10])}`",
     ]
     return "\n".join(lines)
 
 
 def run_wave_sync(cfg: SyncWavesConfig) -> dict[str, Any]:
-    """Execute full Wave 18–29 + Micro-Verification ingestion and persist report JSON."""
+    """Execute full Wave 18–39 + Micro-Verification + optional `quantum_dl_modular` ingestion."""
     db = BenchmarkSQLiteDB(Path(cfg.db_path))
     try:
         sync_stats = ingest_all_waves_and_verifications(
@@ -109,11 +121,17 @@ def run_wave_sync(cfg: SyncWavesConfig) -> dict[str, Any]:
             live_logs_dir=Path(cfg.live_logs_dir),
             model_cards_dir=Path(cfg.model_cards_dir),
         )
+        if cfg.sync_modular and cfg.modular_db_path:
+            mod_path = Path(cfg.modular_db_path)
+            if mod_path.exists():
+                sync_stats["modular_sync"] = sync_modular_sqlite_db(db, mod_path)
+            else:
+                sync_stats["modular_sync"] = {"skipped": True, "reason": f"Not found: {mod_path}", "runs_imported": 0}
         snapshot = db.load_snapshot_payload()
     finally:
         db.close()
 
-    reload_res = trigger_webui_reload(cfg.reload_url) if cfg.trigger_reload else {"triggered": False}
+    reload_res = trigger_webui_reload(cfg.reload_url, timeout_s=cfg.reload_timeout_s) if cfg.trigger_reload else {"triggered": False}
     md_summary = format_catalog_summary_markdown(snapshot, sync_stats)
     print(md_summary)
 
@@ -144,13 +162,16 @@ def run_wave_sync(cfg: SyncWavesConfig) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> SyncWavesConfig:
     """Parse CLI arguments into `SyncWavesConfig`."""
-    p = argparse.ArgumentParser(description="Sync Waves 18–29 and micro-verifications into SQLite & WebUI.")
+    p = argparse.ArgumentParser(description="Sync Waves 18–39, micro-verifications, and quantum_dl_modular into SQLite & WebUI.")
     p.add_argument("--db-path", type=str, default=str(DEFAULT_DB_PATH))
-    p.add_argument("--cache-dir", type=str, default=str(REPO_ROOT / ".cache"))
+    p.add_argument("--cache-dir", type=str, default=str(DEFAULT_DATA_DIR))
     p.add_argument("--live-logs-dir", type=str, default=str(DEFAULT_LIVE_LOGS_DIR))
     p.add_argument("--model-cards-dir", type=str, default=str(DEFAULT_MODEL_CARDS_DIR))
-    p.add_argument("--report-json", type=str, default=str(REPO_ROOT / ".cache" / "webui_wave_sync_report.json"))
+    p.add_argument("--modular-db", type=str, default=str(DEFAULT_MODULAR_DB_PATH), help="Path to quantum_dl_modular/.cache/benchmarks.db")
+    p.add_argument("--no-modular", action="store_true", help="Skip importing quantum_dl_modular SQLite runs.")
+    p.add_argument("--report-json", type=str, default=str(DEFAULT_DATA_DIR / "webui_wave_sync_report.json"))
     p.add_argument("--reload-url", type=str, default="http://127.0.0.1:8765/api/reload")
+    p.add_argument("--reload-timeout", type=float, default=DEFAULT_RELOAD_TIMEOUT_SEC, help="Reload HTTP timeout (s).")
     p.add_argument("--trigger-reload", action="store_true", help="Send POST /api/reload to running WebUI server.")
     ns = p.parse_args(argv)
     return SyncWavesConfig(
@@ -158,9 +179,12 @@ def parse_args(argv: list[str] | None = None) -> SyncWavesConfig:
         cache_dir=ns.cache_dir,
         live_logs_dir=ns.live_logs_dir,
         model_cards_dir=ns.model_cards_dir,
+        modular_db_path=ns.modular_db,
+        sync_modular=not bool(ns.no_modular),
         report_json=ns.report_json,
         reload_url=ns.reload_url,
         trigger_reload=bool(ns.trigger_reload),
+        reload_timeout_s=float(ns.reload_timeout),
     )
 
 

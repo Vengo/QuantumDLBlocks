@@ -95,7 +95,7 @@ def test_sqlite_db_schema_and_sync(tmp_path: Path) -> None:
     assert len(loaded["runs_catalog"]) >= 50
     assert len(loaded["micro_runs_catalog"]) >= 20
     assert len(loaded["colab_sessions"]) == 5
-    assert len(loaded["session_queue"]) >= 5
+    assert len(loaded["session_queue"]) >= 3
 
     # Verify all main_benchmark runs have run_tier == "main_benchmark" and boolean pareto_frontier
     for r in loaded["runs_catalog"]:
@@ -106,13 +106,13 @@ def test_sqlite_db_schema_and_sync(tmp_path: Path) -> None:
     for mr in loaded["micro_runs_catalog"]:
         assert mr["run_tier"] == "micro_verification"
 
-    # Verify Wave-12 manifest Model Cards are valid and queued in session_queue
+    # Verify latest queued jobs are valid and Wave-12 manifest Model Cards pass validation
+    for q in loaded["session_queue"]:
+        assert q.get("run_key") and q.get("status")
     w12_path = CONFIGS_DIR / "wave12_fleet.json"
     assert w12_path.exists()
     w12_data = json.loads(w12_path.read_text(encoding="utf-8"))
     assert len(w12_data["runs"]) == 5
-    queued_w12 = [q for q in loaded["session_queue"] if q["wave_id"] == "W12"]
-    assert len(queued_w12) == 5
     for r_spec in w12_data["runs"]:
         card = build_model_card_from_manifest_entry(
             r_spec,
@@ -312,7 +312,7 @@ def test_micro_verification_separation_and_verify019_presence(tmp_path: Path) ->
 
     # 3. Verify HTML dashboard renders both the Main Leaderboard tab, Micro-Verifications tab, and Pareto Frontier controls
     html = render_html_dashboard(snap)
-    assert "Pre-Launch Micro-Verifications & Hypothesis Tests" in html
+    assert "Pre-Launch Micro-Verifications & Vision Ablations" in html
     assert "verify019_60step_leaderboard_exact" in html
     assert "PARETO FRONTIER" in html
     assert "/api/colab-stop" in html

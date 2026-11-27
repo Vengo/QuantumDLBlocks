@@ -18,15 +18,26 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import threading
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def resolve_data_dir() -> Path:
+    """Resolve the base `.cache` data directory from `QDL_DATA_DIR` or `REPO_ROOT / '.cache'`."""
+    raw = os.environ.get("QDL_DATA_DIR", "").strip()
+    return Path(raw).resolve() if raw else (REPO_ROOT / ".cache")
+
+
 DEFAULT_CONFIGS_DIR = REPO_ROOT / "configs"
-DEFAULT_MODEL_CARDS_DIR = REPO_ROOT / ".cache" / "model_cards"
-DEFAULT_LIVE_LOGS_DIR = REPO_ROOT / ".cache" / "live_logs"
+DEFAULT_DATA_DIR = resolve_data_dir()
+DEFAULT_MODEL_CARDS_DIR = DEFAULT_DATA_DIR / "model_cards"
+DEFAULT_LIVE_LOGS_DIR = DEFAULT_DATA_DIR / "live_logs"
 
 TPU_V5E_BF16_PEAK_TFLOPS = 197.0
 BLACKWELL_RTX6000_BF16_PEAK_TFLOPS = 503.8
@@ -279,7 +290,7 @@ def _build_cli_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--overcomplete-two-beam", action="store_true")
     parser.add_argument("--two-beam-seed-adapter", action="store_true")
     parser.add_argument("--num-layers", type=int, default=6)
-    parser.add_argument("--embed-dim", type=int, default=1024)
+    parser.add_argument("--embed-dim", "--complex-dim", dest="embed_dim", type=int, default=1024)
     parser.add_argument("--num-heads", type=int, default=16)
     parser.add_argument("--hidden-dim", type=int, default=None)
     parser.add_argument("--frame-expansion", type=float, default=None)
@@ -293,10 +304,13 @@ def _build_cli_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--zero-init-classical", action="store_true")
     parser.add_argument("--true-layer0-v-residual", action="store_true")
     parser.add_argument("--classical-stiefel-penalty", type=float, default=0.0)
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--batch-size", "--micro-batch-size", dest="batch_size", type=int, default=128)
+    parser.add_argument("--max-batch-tokens", type=int, default=0)
+    parser.add_argument("--target-tokens", type=int, default=0)
+    parser.add_argument("--cooldown-fraction", type=float, default=None)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--seq-len", type=int, default=512)
-    parser.add_argument("--num-value-embeddings", type=int, default=0)
+    parser.add_argument("--num-value-embeddings", "--num-ve-banks", dest="num_value_embeddings", type=int, default=0)
     parser.add_argument("--unet-skip-mode", type=str, default="matrix")
     parser.add_argument("--fused-qkv", "--use-fused-qkv", dest="use_fused_qkv", action="store_true")
     parser.add_argument("--skip-attn-layers", type=str, default="")
@@ -589,13 +603,21 @@ def parse_cli_args_to_card_sections(cli_args: str) -> tuple[dict[str, Any], dict
     architecture["params_M"] = _estimate_params_m(architecture)
     architecture["params_M_est"] = architecture["params_M"]
 
+    if ns.cooldown_fraction is not None:
+        optimization["wsd_decay_fraction"] = float(ns.cooldown_fraction)
+        optimization["schedule"] = "wsd"
+
     seq_len_train = int(ns.seq_len)
     batch_size = int(ns.batch_size)
     grad_accum = int(ns.grad_accum)
-    tokens_per_step = batch_size * seq_len_train * grad_accum
+    tokens_per_step = int(ns.max_batch_tokens) if int(ns.max_batch_tokens) > 0 else (batch_size * seq_len_train * grad_accum)
     num_shards = int(ns.num_shards)
     epochs = int(ns.epochs)
-    target_tokens_m = round(float(num_shards * epochs * 100.0), 1)
+    target_tokens_m = (
+        round(float(ns.target_tokens) / 1e6, 2)
+        if int(ns.target_tokens) > 0
+        else round(float(num_shards * epochs * 100.0), 1)
+    )
 
     data_and_batch: dict[str, Any] = {
         "dataset": "FineWeb10B (GPT-2 Vocab 50,304 / Active Val Vocab 50,257)",
@@ -603,7 +625,7 @@ def parse_cli_args_to_card_sections(cli_args: str) -> tuple[dict[str, Any], dict
         "epochs": epochs,
         "target_tokens_M": target_tokens_m,
         "seq_len_train": seq_len_train,
-        "seq_len_val": seq_len_train,
+        "seq_len_val": 512,
         "val_tokens": int(ns.val_tokens),
         "val_vocab_size": 50257,
         "batch_size": batch_size,
@@ -1204,9 +1226,18 @@ def save_model_card_atomic(card: dict[str, Any], model_cards_dir: Path = DEFAULT
     model_cards_dir.mkdir(parents=True, exist_ok=True)
     run_key = str(card["run_key"])
     out_path = model_cards_dir / f"{run_key}.json"
-    tmp_path = model_cards_dir / f".{run_key}.json.tmp"
-    tmp_path.write_text(json.dumps(card, indent=2), encoding="utf-8")
-    tmp_path.replace(out_path)
+    tmp_path = model_cards_dir / f".{run_key}.{os.getpid()}.{threading.get_ident()}.json.tmp"
+    replaced = False
+    try:
+        tmp_path.write_text(json.dumps(card, indent=2), encoding="utf-8")
+        tmp_path.replace(out_path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return out_path
 
 
@@ -1461,11 +1492,20 @@ class DynamicWaveRegistry:
         return specs
 
     def is_run_completed_locally(self, spec: dict[str, Any]) -> bool:
-        """Return True if the run's local log file contains `COMPLETED` or its model card is marked completed."""
+        """Return True if the run's local results/log tail or model card confirms completion."""
+        local_json = self.live_logs_dir / Path(spec["json"]).name
+        if local_json.exists():
+            try:
+                jdata = json.loads(local_json.read_text(encoding="utf-8"))
+                if isinstance(jdata, dict) and "completed" in jdata:
+                    return bool(jdata["completed"])
+            except Exception:
+                pass
         local_log = self.live_logs_dir / Path(spec["log"]).name
         if local_log.exists():
             try:
-                if "COMPLETED" in local_log.read_text(encoding="utf-8", errors="replace"):
+                tail_lines = [ln.strip() for ln in local_log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()][-5:]
+                if any("COMPLETED" in ln for ln in tail_lines):
                     return True
             except Exception:
                 pass

@@ -1,17 +1,23 @@
-"""Runtime `TorchDispatchMode` Autograd Efficiency Auditor (`Track 5` / `Wave 44`).
+"""Runtime `TorchDispatchMode` Autograd Efficiency & Quantum Op-Purity Auditor (`Wave 44` / `Wave 91` / `M1`).
 
 When to Use This Building Block:
 - Use `OpCountingDispatchMode`, `AutogradEfficiencyReport`, and `audit_chunked_nll_autograd_efficiency`
   to mechanically verify that custom `torch.autograd.Function` chunked readouts execute a **single**
   backward chunk pass (`bwd_to_fwd_pow_ratio <= 1.05`, `bwd_to_fwd_bmm_ratio <= 3.05`) and zero
   forbidden exponential operations (`aten.exp`, `aten._softmax`, `aten._log_softmax`, `aten.logsumexp`).
+- Use `StrictQuantumDispatchMode`, `STRICT_FORBIDDEN_QUANTUM_OPS`, and `COMPLEX_DTYPES` (`Wave 91` /
+  `M1` promoted from `tests/test_qubit_ensemble_invariants.py`) to verify `100%` `exp`/`softmax`/
+  `relu`/`sigmoid`/`tanh`/`softplus`/`clamp_min`-free quantum attention/entangling execution and zero
+  `torch.complex64`/`torch.complex128` hot-path allocations during `bfloat16` training.
 
-Why It Was Built & Mathematical Provenance (`Track 5` / `Wave 44`):
+Why It Was Built & Mathematical Provenance (`Track 5` / `Wave 44` & `Wave 91`):
 - Prior to Track 5, `CalibratedKroneckerBornChunkedNLLFn.backward` called `_kronecker_chunk_bwd_step`
   followed by `_kronecker_chunk_povm_grad_step` on the same chunk overlap `z_cat`, evaluating
   `_compute_kronecker_chunk_intensity` and `torch.pow(i_tv, boson_p - 1.0)` twice per vocabulary chunk.
 - `OpCountingDispatchMode` intercepts ATen operator dispatches during `forward()` and `backward()` separately,
   turning any duplicate chunk pass or accidental exponential op into an immediate unit-test failure.
+- `StrictQuantumDispatchMode` extends `OpCountingDispatchMode` to intercept backward nonlinearities and
+  any `complex64`/`complex128` Tensor-Core fallback allocations across Wave 91+ models and compliance gates.
 """
 
 from __future__ import annotations
@@ -47,6 +53,27 @@ DEFAULT_FORBIDDEN_POLYNOMIAL_OPS: tuple[str, ...] = (
     "aten._log_softmax",
     "aten.logsumexp",
 )
+
+STRICT_FORBIDDEN_QUANTUM_OPS: tuple[str, ...] = (
+    "aten.exp",
+    "aten.exp2",
+    "aten._softmax",
+    "aten._log_softmax",
+    "aten.logsumexp",
+    "aten.relu",
+    "aten.sigmoid",
+    "aten.tanh",
+    "aten.softplus",
+    "aten.clamp_min",
+    "aten._softmax_backward_data",
+    "aten._log_softmax_backward_data",
+    "aten.threshold_backward",
+    "aten.sigmoid_backward",
+    "aten.tanh_backward",
+    "aten.softplus_backward",
+)
+
+COMPLEX_DTYPES: tuple[torch.dtype, ...] = (torch.complex64, torch.complex128)
 
 
 @dataclass(frozen=True)
@@ -101,6 +128,66 @@ class OpCountingDispatchMode(TorchDispatchMode):
         op_name = _normalize_aten_op_name(func, args)
         self.op_counts[op_name] = self.op_counts.get(op_name, 0) + 1
         return func(*args, **(kwargs or {}))
+
+
+def _contains_complex_dtype(obj: object) -> bool:
+    """Recursively check whether an arg or return structure holds a `complex64`/`complex128` Tensor."""
+    if isinstance(obj, torch.Tensor):
+        return obj.dtype in COMPLEX_DTYPES
+    if isinstance(obj, (tuple, list)):
+        return any(_contains_complex_dtype(item) for item in obj)
+    if isinstance(obj, dict):
+        return any(_contains_complex_dtype(val) for val in obj.values())
+    return False
+
+
+def _extract_clamp_min_bound(args: tuple[object, ...], kwargs: dict[str, object]) -> float | None:
+    """Extract scalar lower bound from an `aten.clamp_min` dispatch for diagnostics."""
+    if len(args) >= 2 and isinstance(args[1], (int, float)):
+        return float(args[1])
+    if "min" in kwargs and isinstance(kwargs["min"], (int, float)):
+        return float(kwargs["min"])
+    return None
+
+
+class StrictQuantumDispatchMode(OpCountingDispatchMode):
+    """Strict `TorchDispatchMode` auditing forbidden nonlinearities and `complex64`/`complex128` allocations.
+
+    Promoted to `qdlblocks.benchmarks.autograd_efficiency_auditor` (`Wave 91` / `M1`) so both unit
+    tests and `scripts/verify_agent_compliance.py` share one canonical runtime op-purity guard (Rule 4).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        for op in STRICT_FORBIDDEN_QUANTUM_OPS:
+            self.op_counts.setdefault(op, 0)
+        self.complex_alloc_ops: list[str] = []
+        self.clamp_min_bounds: list[float | None] = []
+
+    def __torch_dispatch__(
+        self,
+        func: Callable[..., object],
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        kw = kwargs or {}
+        out = super().__torch_dispatch__(func, types, args, kw)
+        if self.op_counts.get("aten.clamp_min", 0) > len(self.clamp_min_bounds):
+            if "clamp_min" in str(func):
+                self.clamp_min_bounds.append(_extract_clamp_min_bound(args, kw))
+        req_dtype = kw.get("dtype")
+        if req_dtype in COMPLEX_DTYPES or _contains_complex_dtype(args) or _contains_complex_dtype(out):
+            self.complex_alloc_ops.append(str(func))
+        return out
+
+    def forbidden_hits(self) -> dict[str, int]:
+        """Return all non-zero counts among `STRICT_FORBIDDEN_QUANTUM_OPS`."""
+        return {
+            op: int(self.op_counts.get(op, 0))
+            for op in STRICT_FORBIDDEN_QUANTUM_OPS
+            if self.op_counts.get(op, 0) > 0
+        }
 
 
 def audit_chunked_nll_autograd_efficiency(

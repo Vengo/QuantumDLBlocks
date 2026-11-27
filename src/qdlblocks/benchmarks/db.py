@@ -24,7 +24,9 @@ import threading
 import time
 from typing import Any
 
+from .db_unified import canonical_repo_name
 from .model_card import (
+    DEFAULT_DATA_DIR,
     DEFAULT_MODEL_CARDS_DIR,
     REPO_ROOT,
     build_model_card_from_manifest_entry,
@@ -35,7 +37,7 @@ from .model_card import (
     update_model_card_telemetry,
 )
 
-DEFAULT_DB_PATH = REPO_ROOT / ".cache" / "benchmarks.db"
+DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "benchmarks.db"
 
 _SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -158,7 +160,27 @@ CREATE TABLE IF NOT EXISTS ui_state (
     state_key TEXT PRIMARY KEY,
     state_json TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS quantum_block_diagnostics (
+    run_key TEXT NOT NULL,
+    step INTEGER NOT NULL,
+    block_index INTEGER NOT NULL,
+    block_type TEXT NOT NULL,
+    purity REAL NOT NULL,
+    entropy REAL NOT NULL,
+    eff_rank REAL NOT NULL,
+    cptp_stiefel_err REAL NOT NULL,
+    mcweeny_residual REAL NOT NULL,
+    trace_err REAL NOT NULL,
+    PRIMARY KEY (run_key, step, block_index),
+    FOREIGN KEY (run_key) REFERENCES runs(run_key) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_qdiag_run_step ON quantum_block_diagnostics(run_key, step);
 """
+
+_MODULAR_MIN_MAIN_TOKENS_M = 5.0
+_MODULAR_TIERS = ("flagship_benchmark", "historical_reference_anchor", "fineweb_speedrun", "component_ablation", "proxy_ablation")
 
 
 def classify_run_tier(
@@ -180,24 +202,38 @@ def classify_run_tier(
         tok_m = float(target_tokens_M or 0.0)
 
     mc_dict = model_card if isinstance(model_card, dict) else {}
-    mc_tier = str(mc_dict.get("run_tier") or entry_dict.get("run_tier") or "").strip()
+    mc_tier = str(mc_dict.get("run_tier") or entry_dict.get("run_tier") or entry_dict.get("source_tier") or "").strip()
     task_domain = str(mc_dict.get("task_domain") or entry_dict.get("task_domain") or "").strip()
+    repo = str(entry_dict.get("repo") or mc_dict.get("repo") or "").strip()
     rk_low = str(run_key or "").strip().lower()
     wid_up = str(wave_id or mc_dict.get("wave_id") or "").strip().upper()
 
     if task_domain == "vision_ablation" or any(k in rk_low for k in ("cifar100", "1000class", "imagenet1k")):
         return "micro_verification"
-    if rk_low.startswith(("verify", "micro_", "plan0", "h1_", "h2_", "h3_")) or wid_up in ("MICRO", "VERIFY"):
+    if (
+        rk_low.startswith(
+            ("verify", "micro_", "plan0", "h1_", "h2_", "h3_", "w83b_ablation_", "w84_screen_", "smoke_", "test_", "benchmark_")
+        )
+        or "smoke_test" in rk_low
+        or "flagship_smoke_" in rk_low
+        or wid_up in ("MICRO", "VERIFY")
+    ):
         return "micro_verification"
     if (
         task_domain == "fineweb_edu_local"
         or mc_tier == "fineweb_edu_local"
-        or rk_low.startswith(tuple(f"w{n}_" for n in range(18, 100)))
-        or wid_up in {f"W{n}" for n in range(18, 100)}
+        or rk_low.startswith(tuple(f"w{n}_" for n in range(18, 40)))
+        or wid_up in {f"W{n}" for n in range(18, 40)}
     ):
         return "fineweb_edu_local"
-    if mc_tier == "micro_verification":
+    if mc_tier == "micro_verification" or task_domain == "micro_verification":
         return "micro_verification"
+    if mc_tier in ("flagship_benchmark", "historical_reference_anchor"):
+        return "main_benchmark"
+    if mc_tier in _MODULAR_TIERS or task_domain in _MODULAR_TIERS or repo == "quantum_dl_modular":
+        if 0.0 < tok_m < _MODULAR_MIN_MAIN_TOKENS_M:
+            return "micro_verification"
+        return "main_benchmark"
     if rk_low.startswith("w14_local_") or wid_up == "W14":
         return "main_benchmark"
     if mc_tier == "main_benchmark" and tok_m >= 50.0:
@@ -223,10 +259,8 @@ def compute_family_pareto_and_obsolete(
     """Compute per-family 2D `(wall_min, best_val_ce)` Pareto frontiers and wave-superseded obsolete flags.
 
     - For `main_benchmark`: global 2D Pareto frontier per `arch_family` + automatic wave-superseded obsolete marking.
-    - For `fineweb_edu_local`: independent 2D Pareto frontiers bucketed by token horizon (`<= 10.0M` vs
-      `10.0M..50.0M` vs `> 50.0M`) and wave family so `W28` (`7.37M`), `W25` (`29.49M`), `W27` (`29.49M`),
-      and `W26` (`44.24M`) are marked `pareto_frontier = True` within their horizon bucket and never falsely
-      marked obsolete.
+    - For `fineweb_edu_local` and `quantum_dl_modular` component/proxy ablations: independent 2D Pareto
+      frontiers bucketed by token horizon without falsely marking non-frontier ablations obsolete.
     """
     exp_set = set(explicit_overrides or set())
     def_reasons = dict(default_obsolete_reasons or {})
@@ -249,7 +283,13 @@ def compute_family_pareto_and_obsolete(
             continue
         fam = str(r.get("arch_family") or "quantum_born")
         tok_m = float(r.get("target_tokens_M") or r.get("live_tokens_M") or 900.0)
-        if tier == "main_benchmark":
+        mc_dict = r.get("model_card") if isinstance(r.get("model_card"), dict) else {}
+        repo = canonical_repo_name(r.get("repo") or mc_dict.get("repo"))
+        src_tier = str(r.get("source_tier") or mc_dict.get("source_tier") or "")
+        if tier == "main_benchmark" and repo == "quantum_dl_modular" and src_tier in ("component_ablation", "proxy_ablation"):
+            m_bucket = "le_12m" if tok_m <= 12.0 else ("12m_to_30m" if tok_m <= 30.0 else "gt_30m")
+            edu_buckets.setdefault(f"modular_{fam}_{m_bucket}", []).append(r)
+        elif tier == "main_benchmark":
             fam_bucket = f"{fam}_local" if (rkey.lower().startswith("w14_local_") or (0.0 < tok_m < 50.0)) else fam
             completed_by_family.setdefault(fam_bucket, []).append(r)
         elif tier == "fineweb_edu_local":
@@ -326,6 +366,9 @@ def compute_family_pareto_and_obsolete(
         rkey = str(r.get("key") or r.get("run_key") or "")
         tier = str(r.get("run_tier") or "main_benchmark")
         fam = str(r.get("arch_family") or "quantum_born")
+        mc_dict = r.get("model_card") if isinstance(r.get("model_card"), dict) else {}
+        repo = canonical_repo_name(r.get("repo") or mc_dict.get("repo"))
+        src_tier = str(r.get("source_tier") or mc_dict.get("source_tier") or "")
         run_state = str(r.get("run_state") or r.get("status") or "IDLE").upper()
         is_pareto = rkey in pareto_keys
         r["pareto_frontier"] = is_pareto
@@ -333,7 +376,8 @@ def compute_family_pareto_and_obsolete(
         has_explicit = (rkey in exp_set) or bool(r.get("explicit_user_override"))
         r["explicit_user_override"] = bool(has_explicit)
 
-        if tier in ("micro_verification", "fineweb_edu_local"):
+        is_modular_ablation = repo == "quantum_dl_modular" and src_tier in ("component_ablation", "proxy_ablation")
+        if tier in ("micro_verification", "fineweb_edu_local") or is_modular_ablation:
             if has_explicit:
                 is_obs = bool(r.get("obsolete", False))
                 obs_reason = str(r.get("obsolete_reason") or "") if is_obs else ""
@@ -405,6 +449,9 @@ class BenchmarkSQLiteDB:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.executescript(_SCHEMA_DDL)
+            from .db_unified import ensure_unified_schema
+
+            ensure_unified_schema(self._conn)
             self._conn.commit()
 
     def close(self) -> None:
@@ -444,11 +491,27 @@ class BenchmarkSQLiteDB:
             or classify_run_tier(run_key, target_tok_m, wave_id=wave_id, model_card=mc)
         )
 
-        # Preserve existing explicit_user_override in DB unless explicitly passed
+        # Preserve existing explicit_user_override & ingested telemetry in DB across empty-log re-collects
         existing_row = cur.execute(
-            "SELECT explicit_user_override, obsolete, obsolete_reason, obsolete_at FROM runs WHERE run_key = ?",
+            """
+            SELECT explicit_user_override, obsolete, obsolete_reason, obsolete_at,
+                   best_eval_state, best_val_ce, best_val_ppl, best_top1, best_top5,
+                   official_10m_val_ce, official_10m_top1_acc,
+                   latest_hot_val_ce, latest_fast_ema_val_ce, latest_slow_ema_val_ce,
+                   latest_thermal_gap, mean_purity, mean_von_neumann_entropy,
+                   final_kraus_stiefel_err, final_mcweeny_residual, final_eff_rank,
+                   catalog_entry_json
+            FROM runs WHERE run_key = ?
+            """,
             (run_key,),
         ).fetchone()
+        prev_entry: dict[str, Any] = {}
+        if existing_row is not None:
+            try:
+                prev_entry = json.loads(existing_row["catalog_entry_json"] or "{}")
+            except Exception:
+                prev_entry = {}
+
         if explicit_user_override is not None:
             exp_ov = int(bool(explicit_user_override))
         elif "explicit_user_override" in cat_entry:
@@ -471,8 +534,90 @@ class BenchmarkSQLiteDB:
         status = str(cat_entry.get("run_state") or cat_entry.get("status") or "IDLE")
         boot_status = str(cat_entry.get("boot_status") or status.capitalize())
 
+        repo_name = canonical_repo_name(cat_entry.get("repo") or mc.get("repo") or prev_entry.get("repo"))
+        source_tier = str(cat_entry.get("source_tier") or mc.get("source_tier") or prev_entry.get("source_tier") or "")
+
         entry_copy = dict(cat_entry)
+        for preserve_k in (
+            "best_val_ce",
+            "best_val_ppl",
+            "best_top1",
+            "best_top5",
+            "official_10m_val_ce",
+            "official_10m_val_ppl",
+            "official_10m_top1_acc",
+            "hot_val_ce",
+            "latest_hot_val_ce",
+            "fast_ema_val_ce",
+            "latest_fast_ema_val_ce",
+            "slow_ema_val_ce",
+            "latest_slow_ema_val_ce",
+            "best_state",
+            "best_eval_state",
+            "thermal_gap",
+            "latest_thermal_gap",
+            "mean_purity",
+            "purity",
+            "mean_entropy",
+            "mean_von_neumann_entropy",
+            "mean_mcweeny_residual",
+            "final_mcweeny_residual",
+            "final_kraus_stiefel_err",
+            "kraus_stiefel_err",
+            "final_eff_rank",
+            "has_quantum_diagnostics",
+        ):
+            if entry_copy.get(preserve_k) is None and prev_entry.get(preserve_k) is not None:
+                entry_copy[preserve_k] = prev_entry[preserve_k]
+        if not entry_copy.get("evals") and prev_entry.get("evals"):
+            entry_copy["evals"] = prev_entry["evals"]
+        if not entry_copy.get("steps") and prev_entry.get("steps"):
+            entry_copy["steps"] = prev_entry["steps"]
+
+        if existing_row is not None:
+            col_fallbacks = (
+                ("best_val_ce", "best_val_ce"),
+                ("best_val_ppl", "best_val_ppl"),
+                ("best_top1", "best_top1"),
+                ("best_top5", "best_top5"),
+                ("official_10m_val_ce", "official_10m_val_ce"),
+                ("official_10m_top1_acc", "official_10m_top1_acc"),
+                ("latest_hot_val_ce", "latest_hot_val_ce"),
+                ("hot_val_ce", "latest_hot_val_ce"),
+                ("latest_fast_ema_val_ce", "latest_fast_ema_val_ce"),
+                ("fast_ema_val_ce", "latest_fast_ema_val_ce"),
+                ("latest_slow_ema_val_ce", "latest_slow_ema_val_ce"),
+                ("slow_ema_val_ce", "latest_slow_ema_val_ce"),
+                ("latest_thermal_gap", "latest_thermal_gap"),
+                ("thermal_gap", "latest_thermal_gap"),
+                ("mean_purity", "mean_purity"),
+                ("purity", "mean_purity"),
+                ("mean_von_neumann_entropy", "mean_von_neumann_entropy"),
+                ("mean_entropy", "mean_von_neumann_entropy"),
+                ("final_kraus_stiefel_err", "final_kraus_stiefel_err"),
+                ("final_mcweeny_residual", "final_mcweeny_residual"),
+                ("mean_mcweeny_residual", "final_mcweeny_residual"),
+                ("final_eff_rank", "final_eff_rank"),
+            )
+            for dst_k, src_col in col_fallbacks:
+                if entry_copy.get(dst_k) is None and existing_row[src_col] is not None:
+                    entry_copy[dst_k] = existing_row[src_col]
+
+        resolved_best_state = str(
+            entry_copy.get("best_eval_state")
+            or entry_copy.get("best_state")
+            or (existing_row["best_eval_state"] if existing_row is not None else "")
+            or "hot"
+        )
+        entry_copy["best_eval_state"] = resolved_best_state
+        if entry_copy.get("best_state") is None and (
+            entry_copy.get("hot_val_ce") is not None or entry_copy.get("slow_ema_val_ce") is not None
+        ):
+            entry_copy["best_state"] = resolved_best_state
+
         entry_copy["key"] = run_key
+        entry_copy["repo"] = repo_name
+        entry_copy["source_tier"] = source_tier
         entry_copy["wave_id"] = wave_id
         entry_copy["wave_num"] = wave_num
         entry_copy["arch_family"] = arch_family
@@ -483,6 +628,8 @@ class BenchmarkSQLiteDB:
         entry_copy["obsolete_at"] = obs_at
         entry_copy["explicit_user_override"] = bool(exp_ov)
         if mc:
+            mc["repo"] = repo_name
+            mc["source_tier"] = source_tier
             mc["run_tier"] = run_tier
             mc["pareto_frontier"] = bool(pareto_flag)
             mc["obsolete"] = is_obs
@@ -492,10 +639,20 @@ class BenchmarkSQLiteDB:
 
         now_ts = float(cat_entry.get("timestamp") or time.time())
 
+        def _opt_any(*keys: str) -> float | None:
+            for k in keys:
+                if entry_copy.get(k) is not None:
+                    return float(entry_copy[k])
+            return None
+
         cur.execute(
             """
             INSERT INTO runs (
                 run_key, wave_id, wave_num, wave_label, arch_family, run_tier,
+                repo, source_tier, active_dense_params_M, batch_size, seq_len,
+                best_eval_state, latest_hot_val_ce, latest_fast_ema_val_ce, latest_slow_ema_val_ce,
+                latest_thermal_gap, official_10m_val_ce, official_10m_top1_acc,
+                mean_purity, mean_von_neumann_entropy, final_kraus_stiefel_err, final_mcweeny_residual, final_eff_rank,
                 session, accel, kind, label, short_label, color, status, boot_status,
                 params_M, seed_dim, embed_dim, num_layers, d_ff, readout_type,
                 optimizer_mode, schedule, target_tokens_M, live_tokens_M, last_eval_tokens_M,
@@ -508,6 +665,10 @@ class BenchmarkSQLiteDB:
                 catalog_entry_json, model_card_json, updated_at
             ) VALUES (
                 ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
@@ -525,6 +686,23 @@ class BenchmarkSQLiteDB:
                 wave_label=excluded.wave_label,
                 arch_family=excluded.arch_family,
                 run_tier=excluded.run_tier,
+                repo=excluded.repo,
+                source_tier=excluded.source_tier,
+                active_dense_params_M=excluded.active_dense_params_M,
+                batch_size=excluded.batch_size,
+                seq_len=excluded.seq_len,
+                best_eval_state=COALESCE(NULLIF(excluded.best_eval_state, ''), runs.best_eval_state),
+                latest_hot_val_ce=COALESCE(excluded.latest_hot_val_ce, runs.latest_hot_val_ce),
+                latest_fast_ema_val_ce=COALESCE(excluded.latest_fast_ema_val_ce, runs.latest_fast_ema_val_ce),
+                latest_slow_ema_val_ce=COALESCE(excluded.latest_slow_ema_val_ce, runs.latest_slow_ema_val_ce),
+                latest_thermal_gap=COALESCE(excluded.latest_thermal_gap, runs.latest_thermal_gap),
+                official_10m_val_ce=COALESCE(excluded.official_10m_val_ce, runs.official_10m_val_ce),
+                official_10m_top1_acc=COALESCE(excluded.official_10m_top1_acc, runs.official_10m_top1_acc),
+                mean_purity=COALESCE(excluded.mean_purity, runs.mean_purity),
+                mean_von_neumann_entropy=COALESCE(excluded.mean_von_neumann_entropy, runs.mean_von_neumann_entropy),
+                final_kraus_stiefel_err=COALESCE(excluded.final_kraus_stiefel_err, runs.final_kraus_stiefel_err),
+                final_mcweeny_residual=COALESCE(excluded.final_mcweeny_residual, runs.final_mcweeny_residual),
+                final_eff_rank=COALESCE(excluded.final_eff_rank, runs.final_eff_rank),
                 session=excluded.session,
                 accel=excluded.accel,
                 kind=excluded.kind,
@@ -547,17 +725,17 @@ class BenchmarkSQLiteDB:
                 current_step=excluded.current_step,
                 total_steps=excluded.total_steps,
                 progress_pct=excluded.progress_pct,
-                live_train_ce=excluded.live_train_ce,
-                ep05_ce=excluded.ep05_ce,
-                ep10_ce=excluded.ep10_ce,
-                ep20_ce=excluded.ep20_ce,
-                ep30_ce=excluded.ep30_ce,
-                best_val_ce=excluded.best_val_ce,
-                best_val_ppl=excluded.best_val_ppl,
-                best_top1=excluded.best_top1,
-                best_top5=excluded.best_top5,
-                final_r_eff=excluded.final_r_eff,
-                final_iso_err=excluded.final_iso_err,
+                live_train_ce=COALESCE(excluded.live_train_ce, runs.live_train_ce),
+                ep05_ce=COALESCE(excluded.ep05_ce, runs.ep05_ce),
+                ep10_ce=COALESCE(excluded.ep10_ce, runs.ep10_ce),
+                ep20_ce=COALESCE(excluded.ep20_ce, runs.ep20_ce),
+                ep30_ce=COALESCE(excluded.ep30_ce, runs.ep30_ce),
+                best_val_ce=COALESCE(excluded.best_val_ce, runs.best_val_ce),
+                best_val_ppl=COALESCE(excluded.best_val_ppl, runs.best_val_ppl),
+                best_top1=COALESCE(excluded.best_top1, runs.best_top1),
+                best_top5=COALESCE(excluded.best_top5, runs.best_top5),
+                final_r_eff=COALESCE(excluded.final_r_eff, runs.final_r_eff),
+                final_iso_err=COALESCE(excluded.final_iso_err, runs.final_iso_err),
                 avg_tok_per_s=excluded.avg_tok_per_s,
                 wall_min=excluded.wall_min,
                 eta_min=excluded.eta_min,
@@ -579,6 +757,23 @@ class BenchmarkSQLiteDB:
                 wave_label,
                 arch_family,
                 run_tier,
+                repo_name,
+                source_tier,
+                float(cat_entry.get("active_dense_params_M") or 0.0),
+                int(cat_entry.get("batch_size") or 16),
+                int(cat_entry.get("seq_len") or 512),
+                resolved_best_state,
+                _opt_any("latest_hot_val_ce", "hot_val_ce"),
+                _opt_any("latest_fast_ema_val_ce", "fast_ema_val_ce"),
+                _opt_any("latest_slow_ema_val_ce", "slow_ema_val_ce"),
+                _opt_any("latest_thermal_gap", "thermal_gap"),
+                _opt_any("official_10m_val_ce"),
+                _opt_any("official_10m_top1_acc"),
+                _opt_any("mean_purity", "purity"),
+                _opt_any("mean_von_neumann_entropy", "mean_entropy"),
+                _opt_any("final_kraus_stiefel_err", "kraus_stiefel_err", "final_iso_err"),
+                _opt_any("final_mcweeny_residual", "mean_mcweeny_residual"),
+                _opt_any("final_eff_rank", "sharp_eff_rank", "final_r_eff"),
                 str(cat_entry.get("session") or run_key),
                 str(cat_entry.get("accel") or ""),
                 str(cat_entry.get("kind") or "gpu").lower(),
@@ -601,17 +796,17 @@ class BenchmarkSQLiteDB:
                 int(cat_entry.get("current_step") or 0),
                 int(cat_entry.get("total_steps") or 0),
                 float(cat_entry.get("progress_pct") or 0.0),
-                float(cat_entry["live_train_ce"]) if cat_entry.get("live_train_ce") is not None else None,
-                float(cat_entry["ep05_ce"]) if cat_entry.get("ep05_ce") is not None else None,
-                float(cat_entry["ep10_ce"]) if cat_entry.get("ep10_ce") is not None else None,
-                float(cat_entry["ep20_ce"]) if cat_entry.get("ep20_ce") is not None else None,
-                float(cat_entry["ep30_ce"]) if cat_entry.get("ep30_ce") is not None else None,
-                float(cat_entry["best_val_ce"]) if cat_entry.get("best_val_ce") is not None else None,
-                float(cat_entry["best_val_ppl"]) if cat_entry.get("best_val_ppl") is not None else None,
-                float(cat_entry["best_top1"]) if cat_entry.get("best_top1") is not None else None,
-                float(cat_entry["best_top5"]) if cat_entry.get("best_top5") is not None else None,
-                float(cat_entry["final_r_eff"]) if cat_entry.get("final_r_eff") is not None else None,
-                float(cat_entry["final_iso_err"]) if cat_entry.get("final_iso_err") is not None else None,
+                _opt_any("live_train_ce"),
+                _opt_any("ep05_ce"),
+                _opt_any("ep10_ce"),
+                _opt_any("ep20_ce"),
+                _opt_any("ep30_ce"),
+                _opt_any("best_val_ce"),
+                _opt_any("best_val_ppl"),
+                _opt_any("best_top1"),
+                _opt_any("best_top5"),
+                _opt_any("final_r_eff", "sharp_eff_rank"),
+                _opt_any("final_iso_err", "kraus_stiefel_err"),
                 float(cat_entry.get("avg_tok_per_s") or 0.0),
                 float(cat_entry.get("wall_min") or 0.0),
                 float(cat_entry.get("eta_min") or 0.0),
@@ -628,18 +823,22 @@ class BenchmarkSQLiteDB:
             ),
         )
 
-        # Replace run_evals
+        # Replace run_evals only when incoming evals are non-empty (preserves DB-ingested evals on empty-log reload)
         evals = cat_entry.get("evals") or []
-        cur.execute("DELETE FROM run_evals WHERE run_key = ?", (run_key,))
         if evals:
-            cur.executemany(
-                """
-                INSERT INTO run_evals (
-                    run_key, eval_idx, step, epoch, tokens_M, elapsed_min,
-                    val_ce, val_ppl, top1_acc, top5_acc, seed_eff_rank, iso_err
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
+            cur.execute("DELETE FROM run_evals WHERE run_key = ?", (run_key,))
+            eval_tuples = []
+            for idx, ev in enumerate(evals):
+                if not isinstance(ev, dict) or ev.get("val_ce") is None:
+                    continue
+                vce = float(ev["val_ce"])
+                hot_ce = float(ev["hot_val_ce"]) if ev.get("hot_val_ce") is not None else vce
+                fast_ce = float(ev["fast_ema_val_ce"]) if ev.get("fast_ema_val_ce") is not None else None
+                slow_ce = float(ev["slow_ema_val_ce"]) if ev.get("slow_ema_val_ce") is not None else None
+                eff_ce = float(ev["effective_val_ce"]) if ev.get("effective_val_ce") is not None else vce
+                gap_f = float(ev["thermal_gap_fast"]) if ev.get("thermal_gap_fast") is not None else (hot_ce - fast_ce if fast_ce is not None else None)
+                gap_s = float(ev["thermal_gap_slow"]) if ev.get("thermal_gap_slow") is not None else (hot_ce - slow_ce if slow_ce is not None else None)
+                eval_tuples.append(
                     (
                         run_key,
                         idx,
@@ -647,22 +846,44 @@ class BenchmarkSQLiteDB:
                         float(ev.get("epoch") or 0.0),
                         float(ev.get("tokens_M") or 0.0),
                         float(ev.get("elapsed_min") or 0.0),
-                        float(ev["val_ce"]),
-                        float(ev.get("val_ppl") or round(math.exp(min(20.0, float(ev["val_ce"]))), 2)),
+                        vce,
+                        float(ev.get("val_ppl") or round(math.exp(min(20.0, vce)), 2)),
                         float(ev.get("top1_acc") or 0.0),
                         float(ev.get("top5_acc") or 0.0),
                         float(ev["seed_eff_rank"]) if ev.get("seed_eff_rank") is not None else None,
                         float(ev.get("iso_err") or 0.0),
+                        str(ev.get("eval_scope") or "screening_65k"),
+                        hot_ce,
+                        fast_ce,
+                        slow_ce,
+                        gap_f,
+                        gap_s,
+                        eff_ce,
+                        float(ev["purity"]) if ev.get("purity") is not None else None,
+                        float(ev["von_neumann_entropy"]) if ev.get("von_neumann_entropy") is not None else None,
+                        float(ev["eff_rank"]) if ev.get("eff_rank") is not None else None,
+                        float(ev["kraus_stiefel_err"]) if ev.get("kraus_stiefel_err") is not None else None,
+                        float(ev["mcweeny_residual"]) if ev.get("mcweeny_residual") is not None else None,
                     )
-                    for idx, ev in enumerate(evals)
-                    if isinstance(ev, dict) and ev.get("val_ce") is not None
-                ],
-            )
+                )
+            if eval_tuples:
+                cur.executemany(
+                    """
+                    INSERT INTO run_evals (
+                        run_key, eval_idx, step, epoch, tokens_M, elapsed_min,
+                        val_ce, val_ppl, top1_acc, top5_acc, seed_eff_rank, iso_err,
+                        eval_scope, hot_val_ce, fast_ema_val_ce, slow_ema_val_ce,
+                        thermal_gap_fast, thermal_gap_slow, effective_val_ce,
+                        purity, von_neumann_entropy, eff_rank, kraus_stiefel_err, mcweeny_residual
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    eval_tuples,
+                )
 
-        # Replace run_steps
+        # Replace run_steps only when incoming steps are non-empty
         steps = cat_entry.get("steps") or []
-        cur.execute("DELETE FROM run_steps WHERE run_key = ?", (run_key,))
         if steps:
+            cur.execute("DELETE FROM run_steps WHERE run_key = ?", (run_key,))
             seen_steps: set[int] = set()
             step_rows = []
             for st in steps:
@@ -680,13 +901,21 @@ class BenchmarkSQLiteDB:
                         float(st.get("elapsed_min") or 0.0),
                         float(st["train_ce"]),
                         float(st.get("tok_per_s") or 0.0),
+                        float(st.get("lr_mult") if st.get("lr_mult") is not None else 1.0),
+                        int(st.get("batch_tokens") or 16384),
+                        int(st.get("tst_bag_size") or 1),
+                        float(st.get("tst_mce_loss") or 0.0),
+                        float(st.get("aux_denoising_loss") or 0.0),
+                        float(st.get("denoise_lambda") or 0.0),
                     )
                 )
             if step_rows:
                 cur.executemany(
                     """
-                    INSERT INTO run_steps (run_key, step, tokens_M, elapsed_min, train_ce, tok_per_s)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO run_steps (
+                        run_key, step, tokens_M, elapsed_min, train_ce, tok_per_s,
+                        lr_mult, batch_tokens, tst_bag_size, tst_mce_loss, aux_denoising_loss, denoise_lambda
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     step_rows,
                 )
@@ -716,6 +945,23 @@ class BenchmarkSQLiteDB:
             cur = self._conn.cursor()
             self._upsert_run_locked(cur, cat_entry, model_card=model_card, explicit_user_override=explicit_user_override)
             self._conn.commit()
+
+    def upsert_block_diagnostics(self, run_key: str, step: int, diags: Any) -> int:
+        """Upsert per-block quantum diagnostics into `quantum_block_diagnostics`."""
+        from .db_unified import upsert_block_diagnostics
+
+        with self._lock:
+            return upsert_block_diagnostics(self._conn, run_key, step, diags)
+
+    def get_diagnostics(self, run_key: str) -> dict[str, Any]:
+        """Return both block-level and eval-level quantum diagnostics for `run_key`."""
+        from .db_unified import get_block_diagnostics, get_eval_diagnostics
+
+        with self._lock:
+            return {
+                "block_diagnostics": get_block_diagnostics(self._conn, run_key),
+                "eval_diagnostics": get_eval_diagnostics(self._conn, run_key),
+            }
 
     def _upsert_colab_session_locked(self, cur: sqlite3.Cursor, session_obj: dict[str, Any]) -> None:
         sess = str(session_obj.get("session") or "")
@@ -1100,18 +1346,33 @@ class BenchmarkSQLiteDB:
 
             evals_by_run: dict[str, list[dict[str, Any]]] = {}
             for erow in cur.execute("SELECT * FROM run_evals ORDER BY run_key, eval_idx ASC").fetchall():
+                vce = float(erow["val_ce"])
+                hot_ce = float(erow["hot_val_ce"]) if erow["hot_val_ce"] is not None else vce
+                eff_ce = float(erow["effective_val_ce"]) if erow["effective_val_ce"] is not None else vce
                 evals_by_run.setdefault(str(erow["run_key"]), []).append(
                     {
                         "step": int(erow["step"]),
                         "epoch": float(erow["epoch"]),
                         "tokens_M": float(erow["tokens_M"]),
                         "elapsed_min": float(erow["elapsed_min"]),
-                        "val_ce": float(erow["val_ce"]),
+                        "eval_scope": str(erow["eval_scope"] or "screening_65k"),
+                        "val_ce": vce,
+                        "hot_val_ce": hot_ce,
+                        "fast_ema_val_ce": float(erow["fast_ema_val_ce"]) if erow["fast_ema_val_ce"] is not None else None,
+                        "slow_ema_val_ce": float(erow["slow_ema_val_ce"]) if erow["slow_ema_val_ce"] is not None else None,
+                        "effective_val_ce": eff_ce,
+                        "thermal_gap_fast": float(erow["thermal_gap_fast"]) if erow["thermal_gap_fast"] is not None else None,
+                        "thermal_gap_slow": float(erow["thermal_gap_slow"]) if erow["thermal_gap_slow"] is not None else None,
                         "val_ppl": float(erow["val_ppl"]),
                         "top1_acc": float(erow["top1_acc"]),
                         "top5_acc": float(erow["top5_acc"]),
                         "seed_eff_rank": float(erow["seed_eff_rank"]) if erow["seed_eff_rank"] is not None else None,
                         "iso_err": float(erow["iso_err"]),
+                        "purity": float(erow["purity"]) if erow["purity"] is not None else None,
+                        "von_neumann_entropy": float(erow["von_neumann_entropy"]) if erow["von_neumann_entropy"] is not None else None,
+                        "eff_rank": float(erow["eff_rank"]) if erow["eff_rank"] is not None else None,
+                        "kraus_stiefel_err": float(erow["kraus_stiefel_err"]) if erow["kraus_stiefel_err"] is not None else None,
+                        "mcweeny_residual": float(erow["mcweeny_residual"]) if erow["mcweeny_residual"] is not None else None,
                     }
                 )
 
@@ -1124,6 +1385,12 @@ class BenchmarkSQLiteDB:
                         "elapsed_min": float(srow["elapsed_min"]),
                         "train_ce": float(srow["train_ce"]),
                         "tok_per_s": float(srow["tok_per_s"]),
+                        "lr_mult": float(srow["lr_mult"]) if srow["lr_mult"] is not None else 1.0,
+                        "batch_tokens": int(srow["batch_tokens"]) if srow["batch_tokens"] is not None else 16384,
+                        "tst_bag_size": int(srow["tst_bag_size"]) if srow["tst_bag_size"] is not None else 1,
+                        "tst_mce_loss": float(srow["tst_mce_loss"]) if srow["tst_mce_loss"] is not None else 0.0,
+                        "aux_denoising_loss": float(srow["aux_denoising_loss"]) if srow["aux_denoising_loss"] is not None else 0.0,
+                        "denoise_lambda": float(srow["denoise_lambda"]) if srow["denoise_lambda"] is not None else 0.0,
                     }
                 )
 
@@ -1139,6 +1406,8 @@ class BenchmarkSQLiteDB:
                 except Exception:
                     mc = {}
                 entry["key"] = rk
+                entry["repo"] = canonical_repo_name(rrow["repo"] or entry.get("repo") or mc.get("repo"))
+                entry["source_tier"] = str(rrow["source_tier"] or entry.get("source_tier") or mc.get("source_tier") or "")
                 entry["wave_id"] = str(rrow["wave_id"])
                 entry["wave_num"] = float(rrow["wave_num"])
                 entry["arch_family"] = str(rrow["arch_family"])
@@ -1146,6 +1415,39 @@ class BenchmarkSQLiteDB:
                 entry["run_state"] = str(rrow["status"])
                 entry["best_val_ce"] = float(rrow["best_val_ce"]) if rrow["best_val_ce"] is not None else None
                 entry["best_val_ppl"] = float(rrow["best_val_ppl"]) if rrow["best_val_ppl"] is not None else None
+                entry["best_top1"] = float(rrow["best_top1"]) if rrow["best_top1"] is not None else entry.get("best_top1")
+                entry["best_top5"] = float(rrow["best_top5"]) if rrow["best_top5"] is not None else entry.get("best_top5")
+                best_ev_st = str(rrow["best_eval_state"] or entry.get("best_eval_state") or entry.get("best_state") or "hot")
+                entry["best_eval_state"] = best_ev_st
+                entry["best_state"] = entry.get("best_state") or best_ev_st
+                hot_v = float(rrow["latest_hot_val_ce"]) if rrow["latest_hot_val_ce"] is not None else entry.get("latest_hot_val_ce", entry.get("hot_val_ce"))
+                fast_v = float(rrow["latest_fast_ema_val_ce"]) if rrow["latest_fast_ema_val_ce"] is not None else entry.get("latest_fast_ema_val_ce", entry.get("fast_ema_val_ce"))
+                slow_v = float(rrow["latest_slow_ema_val_ce"]) if rrow["latest_slow_ema_val_ce"] is not None else entry.get("latest_slow_ema_val_ce", entry.get("slow_ema_val_ce"))
+                tgap_v = float(rrow["latest_thermal_gap"]) if rrow["latest_thermal_gap"] is not None else entry.get("latest_thermal_gap", entry.get("thermal_gap"))
+                entry["latest_hot_val_ce"] = hot_v
+                entry["hot_val_ce"] = hot_v
+                entry["latest_fast_ema_val_ce"] = fast_v
+                entry["fast_ema_val_ce"] = fast_v
+                entry["latest_slow_ema_val_ce"] = slow_v
+                entry["slow_ema_val_ce"] = slow_v
+                entry["latest_thermal_gap"] = tgap_v
+                entry["thermal_gap"] = tgap_v
+                if rrow["official_10m_val_ce"] is not None:
+                    entry["official_10m_val_ce"] = float(rrow["official_10m_val_ce"])
+                if rrow["official_10m_top1_acc"] is not None:
+                    entry["official_10m_top1_acc"] = float(rrow["official_10m_top1_acc"])
+                entry["mean_purity"] = float(rrow["mean_purity"]) if rrow["mean_purity"] is not None else entry.get("mean_purity", entry.get("purity"))
+                entry["purity"] = entry["mean_purity"]
+                entry["mean_von_neumann_entropy"] = float(rrow["mean_von_neumann_entropy"]) if rrow["mean_von_neumann_entropy"] is not None else entry.get("mean_von_neumann_entropy", entry.get("mean_entropy"))
+                entry["mean_entropy"] = entry["mean_von_neumann_entropy"]
+                entry["final_kraus_stiefel_err"] = float(rrow["final_kraus_stiefel_err"]) if rrow["final_kraus_stiefel_err"] is not None else entry.get("final_kraus_stiefel_err", entry.get("kraus_stiefel_err"))
+                if entry.get("kraus_stiefel_err") is None and entry["final_kraus_stiefel_err"] is not None:
+                    entry["kraus_stiefel_err"] = entry["final_kraus_stiefel_err"]
+                entry["final_mcweeny_residual"] = float(rrow["final_mcweeny_residual"]) if rrow["final_mcweeny_residual"] is not None else entry.get("final_mcweeny_residual", entry.get("mean_mcweeny_residual"))
+                entry["mean_mcweeny_residual"] = entry["final_mcweeny_residual"]
+                entry["final_eff_rank"] = float(rrow["final_eff_rank"]) if rrow["final_eff_rank"] is not None else entry.get("final_eff_rank", entry.get("sharp_eff_rank"))
+                if entry.get("sharp_eff_rank") is None and entry["final_eff_rank"] is not None:
+                    entry["sharp_eff_rank"] = entry["final_eff_rank"]
                 entry["wall_min"] = float(rrow["wall_min"])
                 entry["pareto_frontier"] = bool(rrow["pareto_frontier"])
                 entry["obsolete"] = bool(rrow["obsolete"])
@@ -1156,10 +1458,21 @@ class BenchmarkSQLiteDB:
                 entry["run_tier"] = classify_run_tier(rk, entry, entry["wave_id"], mc)
 
                 params_m = float(entry.get("params_M") or rrow["params_M"] or 10.4)
+                from .active_compute_and_eval_normalizer import (
+                    infer_active_dense_params_m,
+                    split_homogeneous_trajectory_and_official_10m,
+                )
+
+                active_m = float(
+                    entry.get("active_dense_params_M")
+                    or rrow["active_dense_params_M"]
+                    or infer_active_dense_params_m(rk, entry, mc)
+                    or params_m
+                )
+                entry["active_dense_params_M"] = round(active_m, 4)
                 tot_steps = max(1, int(entry.get("total_steps") or rrow["total_steps"] or 900))
                 live_tok_m = float(entry.get("live_tokens_M") or rrow["live_tokens_M"] or 0.0)
-                if entry.get("compute_tflops") is None:
-                    entry["compute_tflops"] = round(6.0 * params_m * live_tok_m, 2)
+                entry["compute_tflops"] = round(6.0 * active_m * live_tok_m, 2)
 
                 existing_evals = entry.get("evals") if isinstance(entry.get("evals"), list) else []
                 if rk in evals_by_run:
@@ -1169,10 +1482,7 @@ class BenchmarkSQLiteDB:
                         base_ev.update(db_ev)
                         ev_step = int(base_ev.get("step") or 0)
                         ev_tok = float(base_ev.get("tokens_M") or 0.0)
-                        if not base_ev.get("compute_tflops") and ev_tok > 0.0:
-                            base_ev["compute_tflops"] = round(6.0 * params_m * ev_tok, 4)
-                        elif base_ev.get("compute_tflops") is None:
-                            base_ev["compute_tflops"] = 0.0
+                        base_ev["compute_tflops"] = round(6.0 * active_m * ev_tok, 4) if ev_tok > 0.0 else 0.0
                         if not base_ev.get("tau_progress") and ev_step > 0:
                             base_ev["tau_progress"] = round(ev_step / tot_steps, 4)
                         elif base_ev.get("tau_progress") is None:
@@ -1182,10 +1492,17 @@ class BenchmarkSQLiteDB:
                         if base_ev.get("kraus_stiefel_err") is None:
                             base_ev["kraus_stiefel_err"] = float(base_ev.get("iso_err") or 0.0)
                         merged_evals.append(base_ev)
-                    entry["evals"] = merged_evals
+                    clean_evals, off_rec = split_homogeneous_trajectory_and_official_10m(merged_evals, entry, active_m)
+                    entry["evals"] = clean_evals
+                    if off_rec is not None and entry.get("official_10m_val_ce") is None:
+                        entry["official_10m_val_ce"] = off_rec["val_ce"]
+                        entry["official_10m_val_ppl"] = off_rec["val_ppl"]
+                        entry["official_10m_top1_acc"] = off_rec["top1_acc"]
                 if rk in steps_by_run:
                     entry["steps"] = steps_by_run[rk]
                 if mc:
+                    mc["repo"] = entry["repo"]
+                    mc["source_tier"] = entry["source_tier"]
                     mc["run_tier"] = entry["run_tier"]
                     mc["pareto_frontier"] = entry["pareto_frontier"]
                     mc["obsolete"] = entry["obsolete"]
@@ -1284,12 +1601,20 @@ class BenchmarkSQLiteDB:
             ]
             pareto_fineweb_edu = [r["key"] for r in fineweb_edu_catalog if r.get("pareto_frontier")]
             queued_cnt = sum(1 for q in session_queue if q.get("status") == "QUEUED")
+            repos_counts: dict[str, int] = {}
+            for e in all_entries:
+                rn = canonical_repo_name(e.get("repo"))
+                repos_counts[rn] = repos_counts.get(rn, 0) + 1
+            block_diag_cnt = int(cur.execute("SELECT COUNT(*) FROM quantum_block_diagnostics").fetchone()[0])
 
             db_stats = {
                 "db_path": str(self.db_path),
                 "main_runs_count": len(main_catalog),
                 "fineweb_edu_runs_count": len(fineweb_edu_catalog),
                 "micro_runs_count": len(micro_catalog),
+                "total_runs_count": len(all_entries),
+                "repos_counts": repos_counts,
+                "block_diagnostics_count": block_diag_cnt,
                 "pareto_classical_count": len(pareto_classical),
                 "pareto_quantum_count": len(pareto_quantum),
                 "pareto_fineweb_edu_count": len(pareto_fineweb_edu),

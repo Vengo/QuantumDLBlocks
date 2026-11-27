@@ -176,7 +176,83 @@ from .standalone_quantum_born_gpt import (
     eval_rank2_krylov_born_logits,
 )
 
+import importlib as _importlib
+from typing import Any as _Any
+
+_LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
+    ".qubit_ensemble_entangled_gpt": (
+        "Int8PhaseVEBank",
+        "QuantumCoherentBlock",
+        "QubitEnsembleEntangledGPT",
+        "QubitEnsembleModelConfig",
+        "SU2QuantumKetBridge",
+        "build_qubit_ensemble_model",
+        "classify_qubit_ensemble_parameters",
+    ),
+    ".looped_qubit_ensemble_gpt": (
+        "LoopedQubitEnsembleConfig",
+        "LoopedQubitEnsembleGPT",
+    ),
+    ".block_diffusion_quantum_gpt": (
+        "BlockDiffusionCorruptionArm",
+        "BlockDiffusionQuantumConfig",
+        "BlockDiffusionQuantumGPT",
+    ),
+    ".fat_quantum_speedrun_gpt": (
+        "FatQuantumBlock",
+        "FatQuantumConfig",
+        "FatQuantumKVCache",
+        "FatQuantumSpeedrunGPT",
+        "compute_fat_doc_ids",
+    ),
+    ".wave96_quantum_speedrun_gpt": (
+        "WAVE96_BD_BLOCK_SIZE",
+        "WAVE96_COMPACT_WY_LAYERS",
+        "WAVE96_DEFAULT_CODA_LAYERS",
+        "WAVE96_DEFAULT_CORE_LAYERS",
+        "WAVE96_DEFAULT_DC",
+        "WAVE96_DEFAULT_NUM_HEADS",
+        "WAVE96_DEFAULT_NUM_LAYERS",
+        "WAVE96_DEFAULT_NUM_LOOPS",
+        "WAVE96_DEFAULT_PRELUDE_LAYERS",
+        "WAVE96_MASK_TOKEN_ID",
+        "WAVE96_V75_VE_BANKS",
+        "WAVE96_V75_WINDOW_SIZE",
+        "Wave96BlockDiffusion",
+        "Wave96KVCache",
+        "Wave96QuantumConfig",
+        "Wave96QuantumSpeedrunGPT",
+        "WindowMode",
+        "compute_wave96_doc_ids",
+    ),
+}
+_SYMBOL_TO_MODULE: dict[str, str] = {
+    sym: mod for mod, syms in _LAZY_MODULE_EXPORTS.items() for sym in syms
+}
+
+
+def __getattr__(name: str) -> _Any:
+    mod_rel = _SYMBOL_TO_MODULE.get(name)
+    if mod_rel is not None:
+        mod = _importlib.import_module(mod_rel, __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_SYMBOL_TO_MODULE))
+
+
 __all__ = [
+    "Int8PhaseVEBank",
+    "QuantumCoherentBlock",
+    "QubitEnsembleEntangledGPT",
+    "QubitEnsembleModelConfig",
+    "SU2QuantumKetBridge",
+    "build_qubit_ensemble_model",
+    "classify_qubit_ensemble_parameters",
     "AllLayerRiemannianStiefelMuon",
     "AllLayerTikhonovRiemannianStiefelMuon",
     "DensityStateMode",
@@ -319,4 +395,32 @@ __all__ = [
     "compute_phase_sensitive_branch_beta",
     "eval_mixed_state_kronecker_born_probs",
     "normalize_raw_phi_per_factor_r_invariant",
+    "LoopedQubitEnsembleConfig",
+    "LoopedQubitEnsembleGPT",
+    "BlockDiffusionCorruptionArm",
+    "BlockDiffusionQuantumConfig",
+    "BlockDiffusionQuantumGPT",
+    "FatQuantumBlock",
+    "FatQuantumConfig",
+    "FatQuantumKVCache",
+    "FatQuantumSpeedrunGPT",
+    "compute_fat_doc_ids",
+    "WAVE96_BD_BLOCK_SIZE",
+    "WAVE96_COMPACT_WY_LAYERS",
+    "WAVE96_DEFAULT_CODA_LAYERS",
+    "WAVE96_DEFAULT_CORE_LAYERS",
+    "WAVE96_DEFAULT_DC",
+    "WAVE96_DEFAULT_NUM_HEADS",
+    "WAVE96_DEFAULT_NUM_LAYERS",
+    "WAVE96_DEFAULT_NUM_LOOPS",
+    "WAVE96_DEFAULT_PRELUDE_LAYERS",
+    "WAVE96_MASK_TOKEN_ID",
+    "WAVE96_V75_VE_BANKS",
+    "WAVE96_V75_WINDOW_SIZE",
+    "Wave96BlockDiffusion",
+    "Wave96KVCache",
+    "Wave96QuantumConfig",
+    "Wave96QuantumSpeedrunGPT",
+    "WindowMode",
+    "compute_wave96_doc_ids",
 ]

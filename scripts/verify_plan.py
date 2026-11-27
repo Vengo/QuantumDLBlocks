@@ -37,9 +37,11 @@ REQUIRED_PLAN_HEADINGS: tuple[str, ...] = (
 
 
 def normalize_plan_id(raw_plan: str) -> tuple[str, Path]:
-    """Normalize `--plan 59` or `--plan 059` into `('059', Path('EXPERIMENT_PLAN_059.md'))` (`<= 8` args)."""
+    """Normalize `--plan 59`, `059`, `113`, or `0113` into canonical padded ID (`<= 8` args)."""
     digits = re.sub(r"[^0-9]", "", str(raw_plan))
-    padded = digits.zfill(3) if digits else DEFAULT_PLAN_NUMBER
+    if not digits:
+        raise ValueError(f"Invalid plan identifier {raw_plan!r}: expected digits.")
+    padded = str(int(digits)).zfill(3)
     return padded, ROOT_DIR / f"EXPERIMENT_PLAN_{padded}.md"
 
 
@@ -73,21 +75,22 @@ def audit_plan_implementation_files(plan_num: str, dry_run: bool = False) -> dic
     all_files = [str(p.relative_to(ROOT_DIR)) for p in (*examples_matched, *tests_matched)]
 
     ast_violations = 0
+    file_reports: list[dict[str, Any]] = []
     if not dry_run and all_files:
-        try:
-            import ast_signature_and_length_linter as ast_linter
+        import ast_signature_and_length_linter as ast_linter
 
-            for p in (*examples_matched, *tests_matched):
-                rep = ast_linter.audit_python_file(p)
-                if not rep.passed:
-                    ast_violations += 1
-        except Exception:
-            ast_violations = 0
+        linter_cfg = ast_linter.LinterConfig(paths=tuple(all_files))
+        for p in (*examples_matched, *tests_matched):
+            rep = ast_linter.audit_python_file(str(p), linter_cfg)
+            file_reports.append({"file": rep["path"], "passed": bool(rep["passed"]), "violations": list(rep["violations"])})
+            if not bool(rep["passed"]):
+                ast_violations += max(1, len(rep["violations"]))
 
     return {
         "matched_example_files": [str(p.relative_to(ROOT_DIR)) for p in examples_matched],
         "matched_test_files": [str(p.relative_to(ROOT_DIR)) for p in tests_matched],
         "ast_violations_count": ast_violations,
+        "file_reports": file_reports,
         "post_implement_pass": bool(ast_violations == 0),
     }
 
@@ -131,9 +134,19 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint (`<= 8` args)."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    payload = run_verify_plan(args)
+    try:
+        payload = run_verify_plan(args)
+    except ValueError as exc:
+        write_standardized_probe_json(
+            json_out=args.json_out,
+            script_name=SCRIPT_NAME,
+            metrics={"plan_number": str(args.plan), "stage": str(args.stage), "overall_pass": False},
+            extra_payload={"error": str(exc)},
+        )
+        print(f"[{SCRIPT_NAME}] error={exc} overall_pass=False")
+        return 1
     print(f"[{SCRIPT_NAME}] plan={payload['metrics']['plan_number']} overall_pass={payload['metrics']['overall_pass']}")
-    return 0
+    return 0 if bool(payload["metrics"]["overall_pass"]) else 1
 
 
 if __name__ == "__main__":

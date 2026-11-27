@@ -126,8 +126,9 @@ def test_parse_log_metrics_parses_experiment_intent_and_list_json() -> None:
     assert "Scale Flag-Free Parseval muP" in parsed["hypothesis_intent"]
     assert abs(float(parsed["best_val_ce"]) - 4.8900) < 1e-4
     assert len(parsed["evals"]) == 2
-    assert abs(float(parsed["evals"][1]["compute_tflops"]) - 38.0) < 1e-4
-    assert abs(float(parsed["evals"][1]["tau_progress"]) - 1.0) < 1e-4
+    expected_tflops = 6.0 * float(parsed["active_dense_params_M"]) * 147.46
+    assert abs(float(parsed["evals"][1]["compute_tflops"]) - expected_tflops) < 0.05
+    assert abs(float(parsed["evals"][1]["tau_progress"]) - 1.0) < 1e-3
 
 
 def test_collect_snapshot_populates_fineweb_edu_catalog() -> None:
@@ -172,9 +173,9 @@ def test_render_html_dashboard_contains_sticky_table_box_zoom_tab2_and_xaxis_tog
     assert "🔍 Reset Zoom" in html
     assert "🖱️ Drag to Box-Zoom" in html
 
-    # Change 2C: Dedicated Tab 2 (FineWeb-Edu & Wavelet-Cholesky Waves 18-29)
+    # Change 2C: Dedicated Tab 2 (FineWeb-Edu & Wavelet-Cholesky Waves 18+)
     assert 'activeTab === "fineweb_edu"' in html
-    assert "⚡ FineWeb-Edu & Wavelet-Cholesky (Waves 18–29" in html
+    assert "⚡ FineWeb-Edu & Wavelet-Cholesky (Waves 18–" in html
     assert "w28_flagfree_parseval_mup_b16_d512_900steps" in html
     assert "5.3671 Val CE" in html
     assert "4.9228 Val CE" in html

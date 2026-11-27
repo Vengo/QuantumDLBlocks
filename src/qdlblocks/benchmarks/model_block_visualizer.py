@@ -595,3 +595,18 @@ def build_architecture_visualizer_payload(live_logs_dir: Path | None = None) -> 
     presets = build_w44_architecture_presets()
     resolved_logs = live_logs_dir if live_logs_dir is not None else Path(".cache/live_logs")
     return {"default_preset": DEFAULT_PRESET_KEY, "presets": {k: asdict(v) for k, v in presets.items()}, "telemetry": load_w44_empirical_telemetry_summary(resolved_logs)}
+
+
+_TEMPLATE_PATH: Path = Path(__file__).resolve().parent / "webui_assets" / "architecture_visualizer_template.html"
+
+
+def _load_architecture_visualizer_template() -> str:
+    return _TEMPLATE_PATH.read_text(encoding="utf-8")
+
+
+def render_architecture_visualizer_html(payload: dict[str, Any] | None = None) -> str:
+    """Render standalone HTML for the Block Architecture Visualizer (`<= 8` args)."""
+    resolved = payload if payload is not None else build_architecture_visualizer_payload()
+    payload_json = json.dumps(resolved)
+    return _load_architecture_visualizer_template().replace("__PAYLOAD_JSON__", payload_json)
+

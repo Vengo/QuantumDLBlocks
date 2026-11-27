@@ -73,7 +73,7 @@ def infer_task_domain(run_key: str, raw_data: dict[str, Any] | None = None) -> s
         return "vision_ablation"
     if rk_low.startswith(("verify", "micro_", "plan0", "h1_", "h2_", "h3_")):
         return "micro_verification"
-    if rk_low.startswith(tuple(f"w{n}_" for n in range(18, 100))):
+    if rk_low.startswith(tuple(f"w{n}_" for n in range(18, 40))):
         return "fineweb_edu_local"
     tok_m = float((raw_data or {}).get("target_tokens_M") or (raw_data or {}).get("total_tokens_M") or 0.0)
     if 0.0 < tok_m < 50.0:
@@ -145,7 +145,7 @@ def _normalize_evals_list(
     """Normalize evaluation checkpoints with `compute_tflops`, `tau_progress`, `sharp_eff_rank`, and `iso_err`."""
     tot_steps = max(1, int(shape["total_steps"]))
     target_tok_m = float(shape["target_tokens_M"])
-    params_m = float(shape["params_M"])
+    active_params_m = float(shape.get("active_dense_params_M") or shape["params_M"])
     tokens_per_step = int(shape["tokens_per_step"])
     norm_evals: list[dict[str, Any]] = []
     for idx, ev in enumerate(raw_evals):
@@ -162,7 +162,7 @@ def _normalize_evals_list(
             tok_m = float(ev["tokens_M"])
         else:
             tok_m = round((step * tokens_per_step) / 1e6, 4) if step > 0 else round(target_tok_m * tau, 4)
-        tflops = float(ev["compute_tflops"]) if ev.get("compute_tflops") is not None else (6.0 * params_m * 1e6 * (tok_m * 1e6) / 1e12)
+        tflops = round(6.0 * active_params_m * tok_m, 4)
         el_min = (
             float(ev["elapsed_min"])
             if ev.get("elapsed_min") is not None
@@ -219,8 +219,11 @@ def _backfill_log_file_if_missing(
     best_ce: float | None,
     avg_tps: float,
     is_completed: bool = True,
+    official_rec: dict[str, Any] | None = None,
 ) -> None:
     """Write or enrich `.log` with `[EXPERIMENT_INTENT]` + `[Epoch ...]` + `COMPLETED` if `[Epoch ` is absent."""
+    from .active_compute_and_eval_normalizer import format_official_shard0_log_line
+
     if not is_completed:
         return
     existing_txt = ""
@@ -258,6 +261,17 @@ def _backfill_log_file_if_missing(
             f"R_sharp: {float(ev.get('sharp_eff_rank') or 16.0):.2f} | beta: {float(ev.get('povm_beta') or 23.68):.2f} | "
             f"{tps_i:,d} tok/s | VRAM: 6.50 GB"
         )
+    if official_rec is not None and official_rec.get("val_ce") is not None:
+        lines.append(
+            format_official_shard0_log_line(
+                int(official_rec.get("step") or (evals[-1]["step"] if evals else 0)),
+                float(official_rec.get("tokens_M") or (evals[-1]["tokens_M"] if evals else spec.target_tokens_M)),
+                spec.seq_len,
+                float(official_rec["val_ce"]),
+                float(official_rec.get("val_ppl") or math.exp(min(20.0, float(official_rec["val_ce"])))),
+                float(official_rec.get("top1_acc") or 0.0),
+            ).rstrip("\n")
+        )
     if best_ce is not None:
         lines.append(f"COMPLETED {spec.run_key} | Best Val CE: {best_ce:.4f} | Speed: {int(round(avg_tps)):,d} tok/s")
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -265,29 +279,49 @@ def _backfill_log_file_if_missing(
 
 
 def normalize_raw_result_to_model_card(
-    run_key: str,
-    raw_data: dict[str, Any] | list[Any],
+    run_key: str | dict[str, Any],
+    raw_data: dict[str, Any] | list[Any] | None = None,
     existing_card: dict[str, Any] | None = None,
     live_logs_dir: Path | None = DEFAULT_LIVE_LOGS_DIR,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Normalize any raw result dict/list or partial ModelCard into `(catalog_entry, model_card_v1)`."""
-    raw_dict = {"evals": raw_data} if isinstance(raw_data, list) else dict(raw_data or {})
-    ex_dict = dict(existing_card or {})
-    merged: dict[str, Any] = {**ex_dict, **raw_dict, "run_key": run_key, "key": run_key}
+) -> tuple[dict[str, Any], dict[str, Any]] | dict[str, Any]:
+    """Normalize any raw result dict/list or partial ModelCard into `(catalog_entry, model_card_v1)` (or `card` if called with a single dict)."""
+    from .active_compute_and_eval_normalizer import (
+        compute_active_dense_tflops,
+        infer_active_dense_params_m,
+        split_homogeneous_trajectory_and_official_10m,
+    )
+    from .db import classify_run_tier
+    from .db_unified import canonical_repo_name, normalize_accuracy_pct
 
-    wave_id, wave_num = infer_wave_id_and_num(run_key, str(merged.get("wave_id") or merged.get("wave") or ""))
+    single_dict_mode = isinstance(run_key, dict) and raw_data is None
+    if isinstance(run_key, dict):
+        raw_dict = dict(run_key)
+        resolved_key = str(raw_dict.get("run_key") or raw_dict.get("key") or "unnamed_run")
+        if live_logs_dir == DEFAULT_LIVE_LOGS_DIR and single_dict_mode:
+            live_logs_dir = None
+    else:
+        resolved_key = str(run_key)
+        raw_dict = {"evals": raw_data} if isinstance(raw_data, list) else dict(raw_data or {})
+
+    ex_dict = dict(existing_card or {})
+    merged: dict[str, Any] = {**ex_dict, **raw_dict, "run_key": resolved_key, "key": resolved_key}
+    repo = canonical_repo_name(merged.get("repo") or ex_dict.get("repo"))
+
+    wave_id, wave_num = infer_wave_id_and_num(resolved_key, str(merged.get("wave_id") or merged.get("wave") or ""))
     w_meta = WAVE_METADATA_W18_TO_W29.get(wave_id)
     plan_id = str(merged.get("plan_id") or (w_meta[1] if w_meta else f"EXPERIMENT_PLAN_{max(1, wave_num + 7):03d}"))
     wave_label = str(merged.get("wave_label") or (w_meta[2] if w_meta else f"Wave {wave_num}"))
     default_hyp = w_meta[3] if w_meta else "QuantumDLBlocks controlled benchmark experiment."
 
-    task_domain = infer_task_domain(run_key, merged)
-    run_tier = "fineweb_edu_local" if task_domain == "fineweb_edu_local" else ("micro_verification" if task_domain in ("micro_verification", "vision_ablation") else "main_benchmark")
+    task_domain = infer_task_domain(resolved_key, merged)
+    run_tier = classify_run_tier(resolved_key, merged, wave_id=wave_id, model_card=ex_dict)
 
     arch_sec = dict(ex_dict.get("architecture") or {})
     dab_sec = dict(ex_dict.get("data_and_batch") or {})
     tel_sec = dict(ex_dict.get("telemetry") or {})
-    shape = _extract_shape_and_horizon(run_key, merged, arch_sec, dab_sec)
+    shape = _extract_shape_and_horizon(resolved_key, merged, arch_sec, dab_sec)
+    active_dense_m = infer_active_dense_params_m(resolved_key, merged, ex_dict)
+    shape["active_dense_params_M"] = active_dense_m
 
     wall_min = float(
         merged.get("wall_min")
@@ -298,21 +332,35 @@ def normalize_raw_result_to_model_card(
     )
     avg_tps = float(merged.get("avg_tok_per_s") or merged.get("img_per_s") or tel_sec.get("avg_tok_per_s") or 18000.0)
     raw_evals = merged.get("evals") or ex_dict.get("evals") or []
-    evals = _normalize_evals_list(raw_evals if isinstance(raw_evals, list) else [], shape, merged, wall_min, avg_tps)
+    all_norm_evals = _normalize_evals_list(raw_evals if isinstance(raw_evals, list) else [], shape, merged, wall_min, avg_tps)
+    for ev_item in all_norm_evals:
+        ev_item["top1_acc"] = normalize_accuracy_pct(ev_item.get("top1_acc"), repo=repo) or 0.0
+        ev_item["top5_acc"] = normalize_accuracy_pct(ev_item.get("top5_acc"), repo=repo) or 0.0
+    evals, official_rec = split_homogeneous_trajectory_and_official_10m(all_norm_evals, merged, active_dense_m)
 
-    best_ce_candidates = [float(e["val_ce"]) for e in evals]
-    for k_ce in ("best_val_ce", "final_val_ce", "best_test_ce", "final_test_ce"):
-        if merged.get(k_ce) is not None:
-            best_ce_candidates.append(float(merged[k_ce]))
-    if tel_sec.get("best_val_ce") is not None:
-        best_ce_candidates.append(float(tel_sec["best_val_ce"]))
+    pos_eval_ces = [float(e["val_ce"]) for e in evals if float(e.get("tokens_M") or 0.0) > 0 or int(e.get("step") or 0) > 0]
+    best_ce_candidates = list(pos_eval_ces) if pos_eval_ces else [float(e["val_ce"]) for e in evals]
+    if merged.get("xray_soup_val_ce") is not None:
+        best_ce_candidates.append(float(merged["xray_soup_val_ce"]))
+    if not best_ce_candidates:
+        for k_ce in ("best_val_ce", "final_val_ce", "best_test_ce", "final_test_ce"):
+            if merged.get(k_ce) is not None:
+                best_ce_candidates.append(float(merged[k_ce]))
+        if tel_sec.get("best_val_ce") is not None:
+            best_ce_candidates.append(float(tel_sec["best_val_ce"]))
+    elif merged.get("best_val_ce") is not None and official_rec is None:
+        best_ce_candidates.append(float(merged["best_val_ce"]))
     best_ce = round(min(best_ce_candidates), 4) if best_ce_candidates else None
 
     if not evals and best_ce is not None:
+        fallback_t1 = normalize_accuracy_pct(
+            merged.get("best_top1") or merged.get("final_top1_acc") or merged.get("best_test_top1_acc") or 22.0,
+            repo=repo,
+        ) or 22.0
         evals = _normalize_evals_list(
             [
                 {"step": 0, "tokens_M": 0.0, "val_ce": round(max(best_ce + 3.2, 8.8), 4), "top1_acc": 3.0},
-                {"step": shape["total_steps"], "tokens_M": shape["target_tokens_M"], "val_ce": best_ce, "top1_acc": float(merged.get("final_top1_acc") or merged.get("best_test_top1_acc") or 22.0)},
+                {"step": shape["total_steps"], "tokens_M": shape["target_tokens_M"], "val_ce": best_ce, "top1_acc": fallback_t1},
             ],
             shape,
             merged,
@@ -322,8 +370,30 @@ def normalize_raw_result_to_model_card(
 
     last_ev = evals[-1] if evals else {}
     best_ppl = round(math.exp(min(20.0, best_ce)), 2) if best_ce is not None else None
-    best_top1 = round(float(merged.get("final_top1_acc") or merged.get("best_test_top1_acc") or tel_sec.get("best_top1") or last_ev.get("top1_acc") or 0.0), 2)
-    best_top5 = round(float(merged.get("final_top5_acc") or merged.get("final_test_top5_acc") or tel_sec.get("best_top5") or last_ev.get("top5_acc") or min(100.0, best_top1 * 1.75)), 2)
+    raw_best_t1 = (
+        merged.get("best_top1")
+        if merged.get("best_top1") is not None
+        else (
+            last_ev.get("top1_acc")
+            or merged.get("final_top1_acc")
+            or merged.get("best_test_top1_acc")
+            or tel_sec.get("best_top1")
+            or 0.0
+        )
+    )
+    best_top1 = round(float(normalize_accuracy_pct(raw_best_t1, repo=repo) or 0.0), 2)
+    raw_best_t5 = (
+        merged.get("best_top5")
+        if merged.get("best_top5") is not None
+        else (
+            last_ev.get("top5_acc")
+            or merged.get("final_top5_acc")
+            or merged.get("final_test_top5_acc")
+            or tel_sec.get("best_top5")
+            or min(100.0, best_top1 * 1.75)
+        )
+    )
+    best_top5 = round(float(normalize_accuracy_pct(raw_best_t5, repo=repo) or 0.0), 2)
     final_r_sharp = last_ev.get("sharp_eff_rank") if last_ev.get("sharp_eff_rank") is not None else merged.get("sharp_eff_rank", merged.get("final_sharp_eff_rank", tel_sec.get("quantum_observables", {}).get("seed_eff_rank")))
     final_iso = float(
         last_ev["kraus_stiefel_err"]
@@ -331,23 +401,23 @@ def normalize_raw_result_to_model_card(
         else (merged.get("final_kraus_stiefel_err") or merged.get("max_kraus_stiefel_err") or merged.get("kraus_stiefel_err") or tel_sec.get("quantum_observables", {}).get("iso_err") or 0.0)
     )
 
-    arch_family = "classical_modded" if "classical" in run_key.lower() else "quantum_born"
+    arch_family = str(merged.get("arch_family") or ("classical_modded" if "classical" in resolved_key.lower() else "quantum_born"))
     sched = str(merged.get("schedule") or ex_dict.get("optimization", {}).get("schedule") or "wsd").lower()
-    short_label = str(merged.get("short_label") or f"[{wave_id}] {run_key}")
+    short_label = str(merged.get("short_label") or f"[{wave_id}] {resolved_key}")
     label = str(merged.get("label") or f"{wave_id} {short_label} (L={shape['num_layers']}, d={shape['embed_dim']}, {shape['target_tokens_M']}M tok)")
     hyp_intent = str(merged.get("hypothesis_intent") or merged.get("hypothesis_summary") or default_hyp)
     hw_str = str(
         merged.get("hardware_budget")
         or ex_dict.get("hardware", {}).get("accelerator")
-        or ("NVIDIA GeForce RTX 5060 Ti (<=15.0GB Local)" if "15gb" in run_key.lower() or wave_num >= 26 else "NVIDIA GeForce RTX 5060 Ti (<=8.0GB Local)")
+        or ("NVIDIA GeForce RTX 5060 Ti (<=15.0GB Local)" if "15gb" in resolved_key.lower() or wave_num >= 26 else "NVIDIA GeForce RTX 5060 Ti (<=8.0GB Local)")
     )
-    session_str = str(ex_dict.get("hardware", {}).get("session") or "local_rtx5060ti")
-    color = str(merged.get("color") or ex_dict.get("color") or deterministic_run_color(run_key))
+    session_str = str(merged.get("session") or ex_dict.get("hardware", {}).get("session") or "local_rtx5060ti")
+    color = str(merged.get("color") or ex_dict.get("color") or deterministic_run_color(resolved_key))
     cli_args = f"--backend cuda --architecture {arch_family} --num-layers {shape['num_layers']} --embed-dim {shape['embed_dim']} --num-heads {shape['num_heads']} --batch-size {shape['batch_size']} --seq-len 512 --schedule {sched}"
 
     card = build_model_card_from_manifest_entry(
         {
-            "key": run_key,
+            "key": resolved_key,
             "session": session_str,
             "hardware": hw_str,
             "label": label,
@@ -359,15 +429,23 @@ def normalize_raw_result_to_model_card(
             "hypothesis_summary": hyp_intent,
             "run_tier": run_tier,
             "default_visible": True,
-            "remote_log": f".cache/live_logs/{run_key}.log",
-            "remote_json": f".cache/live_logs/{run_key}_results.json",
+            "remote_log": f".cache/live_logs/{resolved_key}.log",
+            "remote_json": f".cache/live_logs/{resolved_key}_results.json",
         },
         wave_id=wave_id,
         wave_description=wave_label,
         plan_id=plan_id,
     )
-    card.update({"wave_id": wave_id, "wave_num": wave_num, "wave_label": wave_label, "plan_id": plan_id, "run_tier": run_tier, "task_domain": task_domain, "hypothesis_intent": hyp_intent})
-    card["architecture"].update({"params_M": shape["params_M"], "embed_dim": shape["embed_dim"], "num_layers": shape["num_layers"], "num_heads": shape["num_heads"]})
+    card.update({"repo": repo, "wave_id": wave_id, "wave_num": wave_num, "wave_label": wave_label, "plan_id": plan_id, "run_tier": run_tier, "task_domain": task_domain, "hypothesis_intent": hyp_intent})
+    card["architecture"].update(
+        {
+            "params_M": shape["params_M"],
+            "active_dense_params_M": active_dense_m,
+            "embed_dim": shape["embed_dim"],
+            "num_layers": shape["num_layers"],
+            "num_heads": shape["num_heads"],
+        }
+    )
     card["data_and_batch"].update({"batch_size": shape["batch_size"], "tokens_per_step": shape["tokens_per_step"], "target_tokens_M": shape["target_tokens_M"], "seq_len_val": 512})
 
     raw_steps = merged.get("steps")
@@ -375,12 +453,28 @@ def normalize_raw_result_to_model_card(
         {"step": int(e["step"]), "tokens_M": float(e["tokens_M"]), "elapsed_min": float(e["elapsed_min"]), "train_ce": float(e["val_ce"]), "tok_per_s": float(e.get("tok_per_s") or avg_tps)}
         for e in evals
     ]
-    is_stopped_900m = bool("_900m_" in run_key and shape["total_steps"] >= 10000 and evals and int(last_ev.get("step", 0)) < shape["total_steps"] * 0.8)
-    is_done = not is_stopped_900m
-    run_state_str = "COMPLETED" if is_done else "STOPPED"
-    cur_step = shape["total_steps"] if is_done else int(tel_sec.get("current_step") or last_ev.get("step") or 0)
-    live_tok_m = shape["target_tokens_M"] if is_done else round(float(tel_sec.get("live_tokens_M") or last_ev.get("tokens_M") or 0.0), 2)
-    prog_pct = 100.0 if is_done else round(100.0 * cur_step / max(1, shape["total_steps"]), 1)
+    is_stopped_900m = bool("_900m_" in resolved_key and shape["total_steps"] >= 10000 and evals and int(last_ev.get("step", 0)) < shape["total_steps"] * 0.5 and float(last_ev.get("tokens_M", 0.0)) < 750.0)
+    if "completed" in raw_dict:
+        is_done = bool(raw_dict["completed"])
+    elif "completed" in tel_sec:
+        is_done = bool(tel_sec["completed"])
+    else:
+        is_done = not is_stopped_900m
+    if is_done:
+        run_state_str = "COMPLETED"
+    else:
+        raw_st = str(raw_dict.get("status") or tel_sec.get("run_state") or "").upper()
+        run_state_str = raw_st if raw_st in ("RUNNING", "COMPILING", "STOPPED") else ("STOPPED" if is_stopped_900m else "RUNNING")
+    cur_step = int(last_ev.get("step") or shape["total_steps"]) if is_done else int(raw_dict.get("current_step") or tel_sec.get("current_step") or last_ev.get("step") or 0)
+    live_tok_m = float(last_ev.get("tokens_M") or shape["target_tokens_M"]) if is_done else round(float(tel_sec.get("live_tokens_M") or last_ev.get("tokens_M") or 0.0), 2)
+    prog_pct = 100.0 if is_done else round(100.0 * live_tok_m / max(1e-6, shape["target_tokens_M"]), 1)
+
+    off_val_ce = round(float(official_rec["val_ce"]), 4) if official_rec and official_rec.get("val_ce") is not None else (round(float(merged["official_10m_val_ce"]), 4) if merged.get("official_10m_val_ce") is not None else None)
+    off_val_ppl = round(float(official_rec["val_ppl"]), 2) if official_rec and official_rec.get("val_ppl") is not None else (round(float(merged["official_10m_val_ppl"]), 2) if merged.get("official_10m_val_ppl") is not None else (round(math.exp(min(20.0, off_val_ce)), 2) if off_val_ce is not None else None))
+    raw_off_t1 = official_rec["top1_acc"] if (official_rec and official_rec.get("top1_acc") is not None) else merged.get("official_10m_top1_acc")
+    off_top1 = round(float(normalize_accuracy_pct(raw_off_t1, repo=repo) or 0.0), 2) if raw_off_t1 is not None else None
+    off_milestones = list(merged.get("official_10m_milestones") or ([official_rec] if official_rec is not None else []))
+    xray_soup_ce = round(float(merged["xray_soup_val_ce"]), 4) if merged.get("xray_soup_val_ce") is not None else None
 
     parsed_log = {
         "run_state": run_state_str,
@@ -396,23 +490,35 @@ def normalize_raw_result_to_model_card(
         "best_val_ppl": best_ppl,
         "best_top1": best_top1,
         "best_top5": best_top5,
+        "official_10m_val_ce": off_val_ce,
+        "official_10m_val_ppl": off_val_ppl,
+        "official_10m_top1_acc": off_top1,
+        "xray_soup_val_ce": xray_soup_ce,
         "final_r_eff": round(float(final_r_sharp), 4) if final_r_sharp is not None else None,
         "final_iso_err": round(final_iso, 6),
         "params_M": shape["params_M"],
+        "active_dense_params_M": active_dense_m,
         "evals": evals,
         "steps": steps_list,
     }
     card = update_model_card_telemetry(card, parsed_log)
     card["evals"] = evals
+    if off_val_ce is not None:
+        card["telemetry"]["official_10m_val_ce"] = off_val_ce
+        card["telemetry"]["official_10m_val_ppl"] = off_val_ppl
+        card["telemetry"]["official_10m_top1_acc"] = off_top1
+        card["telemetry"]["official_10m_milestones"] = off_milestones
+    if xray_soup_ce is not None:
+        card["telemetry"]["xray_soup_val_ce"] = xray_soup_ce
 
     if live_logs_dir is not None:
         intent_spec = ExperimentIntentSpec(
-            run_key=run_key,
+            run_key=resolved_key,
             wave_id=wave_id,
             plan_id=plan_id,
             task_domain=task_domain,
             hypothesis_intent=hyp_intent,
-            architecture_summary=str(merged.get("arch_family") or arch_family),
+            architecture_summary=str(merged.get("architecture_summary") or merged.get("arch_family") or arch_family),
             hardware_budget=hw_str,
             arch_family=arch_family,
             batch_size=shape["batch_size"],
@@ -420,17 +526,27 @@ def normalize_raw_result_to_model_card(
             total_steps=shape["total_steps"],
             target_tokens_M=shape["target_tokens_M"],
             params_M=shape["params_M"],
+            active_dense_params_M=active_dense_m,
             embed_dim=shape["embed_dim"],
             num_layers=shape["num_layers"],
             schedule=sched,
             color=color,
             short_label=short_label,
         )
-        _backfill_log_file_if_missing(Path(live_logs_dir) / f"{run_key}.log", intent_spec, evals, best_ce, avg_tps, is_completed=is_done)
+        _backfill_log_file_if_missing(
+            Path(live_logs_dir) / f"{resolved_key}.log",
+            intent_spec,
+            evals,
+            best_ce,
+            avg_tps,
+            is_completed=is_done,
+            official_rec=official_rec,
+        )
 
     cat_entry: dict[str, Any] = {
-        "key": run_key,
-        "run_key": run_key,
+        "key": resolved_key,
+        "run_key": resolved_key,
+        "repo": repo,
         "session": session_str,
         "label": label,
         "short_label": short_label,
@@ -457,7 +573,7 @@ def normalize_raw_result_to_model_card(
         "ps_alive": False,
         "boot_status": "Completed" if is_done else "Stopped",
         "error_msg": "",
-        "latest_log_line": f"{run_state_str} {run_key} (Val CE: {best_ce:.4f})" if best_ce is not None else f"{run_state_str} {run_key}",
+        "latest_log_line": f"{run_state_str} {resolved_key} (Val CE: {best_ce:.4f})" if best_ce is not None else f"{run_state_str} {resolved_key}",
         "current_step": cur_step,
         "total_steps": shape["total_steps"],
         "target_tokens_M": shape["target_tokens_M"],
@@ -465,7 +581,7 @@ def normalize_raw_result_to_model_card(
         "live_tokens_M": live_tok_m,
         "live_train_ce": best_ce,
         "last_eval_tokens_M": float(last_ev.get("tokens_M") or live_tok_m),
-        "compute_tflops": round(6.0 * shape["params_M"] * live_tok_m, 2),
+        "compute_tflops": round(compute_active_dense_tflops(active_dense_m, live_tok_m), 2),
         "tau_progress": round(cur_step / max(1, shape["total_steps"]), 4),
         "eta_min": 0.0,
         "timestamp": time.time(),
@@ -479,10 +595,16 @@ def normalize_raw_result_to_model_card(
         "schedule": sched.upper(),
         "optimizer_mode": "stiefel_muon_adamw",
         "params_M": shape["params_M"],
+        "active_dense_params_M": active_dense_m,
         "best_val_ce": best_ce,
         "best_val_ppl": best_ppl,
         "best_top1": best_top1,
         "best_top5": best_top5,
+        "official_10m_val_ce": off_val_ce,
+        "official_10m_val_ppl": off_val_ppl,
+        "official_10m_top1_acc": off_top1,
+        "official_10m_milestones": off_milestones,
+        "xray_soup_val_ce": xray_soup_ce,
         "ep05_ce": evals[1]["val_ce"] if len(evals) > 1 else (evals[0]["val_ce"] if evals else None),
         "ep10_ce": evals[-1]["val_ce"] if evals else best_ce,
         "ep20_ce": None,
@@ -498,6 +620,8 @@ def normalize_raw_result_to_model_card(
         "steps": steps_list,
         "model_card": card,
     }
+    if single_dict_mode:
+        return card
     return cat_entry, card
 
 

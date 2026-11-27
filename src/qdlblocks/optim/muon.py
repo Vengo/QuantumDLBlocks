@@ -123,6 +123,7 @@ class StiefelMuonConfig:
     use_normuon: bool = False
     normuon_beta2: float = 0.95
     use_twin_rail: bool = False
+    polar_stiefel_retract: bool = False
 
 
 @dataclass(frozen=True)
@@ -211,6 +212,7 @@ class StiefelMuon(torch.optim.Optimizer):
         use_normuon = bool(kwargs.pop("use_normuon", cfg.use_normuon))
         normuon_beta2 = float(kwargs.pop("normuon_beta2", cfg.normuon_beta2))
         use_twin_rail = bool(kwargs.pop("use_twin_rail", cfg.use_twin_rail))
+        polar_stiefel_retract = bool(kwargs.pop("polar_stiefel_retract", cfg.polar_stiefel_retract))
 
         momentum_warmup_steps = int(kwargs.pop("momentum_warmup_steps", 0))
         momentum_init = float(kwargs.pop("momentum_init", 0.85))
@@ -262,6 +264,7 @@ class StiefelMuon(torch.optim.Optimizer):
             use_normuon=use_normuon,
             normuon_beta2=normuon_beta2,
             use_twin_rail=use_twin_rail,
+            polar_stiefel_retract=polar_stiefel_retract,
             rail_fast_beta=rail_fast_beta,
             rail_slow_beta=rail_slow_beta,
             rail_fast_weight=rail_fast_weight,
@@ -421,24 +424,28 @@ class StiefelMuon(torch.optim.Optimizer):
                 cwd_mask = (p * update) > 0.0
                 p.add_(p * cwd_mask, alpha=-lr * wd)
 
-        if stiefel_penalty > 0.0 and (step_num % retract_every == 0):
-            work_dtype = torch.bfloat16 if p.is_cuda else torch.float32
-            w_f = p.to(work_dtype)
-            if w_f.size(0) >= w_f.size(1):
-                gram = w_f.t() @ w_f
-                ident = torch.eye(gram.size(0), device=p.device, dtype=work_dtype)
-                diff = gram - ident
-                denom = 1.0 + (torch.norm(diff.float(), p="fro") / math.sqrt(diff.size(0)))
-                stiefel_grad = (w_f @ (diff / denom)).type_as(p)
-            else:
-                gram = w_f @ w_f.t()
-                ident = torch.eye(gram.size(0), device=p.device, dtype=work_dtype)
-                diff = gram - ident
-                denom = 1.0 + (torch.norm(diff.float(), p="fro") / math.sqrt(diff.size(0)))
-                stiefel_grad = ((diff / denom) @ w_f).type_as(p)
-            p.add_(stiefel_grad, alpha=-stiefel_penalty * retract_every)
-
         p.add_(update, alpha=-lr)
+
+        if stiefel_penalty > 0.0 and (step_num % retract_every == 0):
+            if bool(group.get("polar_stiefel_retract", False)):
+                ns_steps = int(group.get("ns_steps", 5))
+                p.copy_(zeropower_via_polarexpress5(p, steps=ns_steps))
+            else:
+                work_dtype = torch.float32
+                w_f = p.to(work_dtype)
+                if w_f.size(0) >= w_f.size(1):
+                    gram = w_f.t() @ w_f
+                    ident = torch.eye(gram.size(0), device=p.device, dtype=work_dtype)
+                    diff = gram - ident
+                    denom = 1.0 + (torch.norm(diff.float(), p="fro") / math.sqrt(diff.size(0)))
+                    stiefel_grad = (w_f @ (diff / denom)).type_as(p)
+                else:
+                    gram = w_f @ w_f.t()
+                    ident = torch.eye(gram.size(0), device=p.device, dtype=work_dtype)
+                    diff = gram - ident
+                    denom = 1.0 + (torch.norm(diff.float(), p="fro") / math.sqrt(diff.size(0)))
+                    stiefel_grad = ((diff / denom) @ w_f).type_as(p)
+                p.add_(stiefel_grad, alpha=-stiefel_penalty * retract_every)
 
     def _apply_complex_pair_orth_step(
         self,
@@ -502,7 +509,13 @@ class StiefelMuon(torch.optim.Optimizer):
         w_im.add_(u_im.to(dtype=w_im.dtype), alpha=-step_scale)
 
         if stiefel_penalty > 0.0 and (step_num % retract_every == 0):
-            retract_complex_stiefel_pair(w_re, w_im, penalty=stiefel_penalty * float(retract_every))
+            if bool(group.get("polar_stiefel_retract", False)):
+                ns_steps = int(group.get("ns_steps", 5))
+                p_re, p_im = self._polar_complex_2d(w_re, w_im, ns_steps, "polar_express")
+                w_re.copy_(p_re)
+                w_im.copy_(p_im)
+            else:
+                retract_complex_stiefel_pair(w_re, w_im, penalty=stiefel_penalty * float(retract_every))
 
     def _step_joint_complex_pairs(self, group: dict[str, Any]) -> None:
         """Execute Joint-Complex `StiefelMuon` step over paired `(w_re, w_im)` 2D and 3D parameters."""
