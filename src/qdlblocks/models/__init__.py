@@ -225,6 +225,16 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "WindowMode",
         "compute_wave96_doc_ids",
     ),
+    ".wave102_xla_and_looped_quantum_gpt": (
+        "VALID_MLP_MODES",
+        "VALID_TOPOLOGY_MODES",
+        "Wave102LoopStepPhaseConditioner",
+        "Wave102LoopedQuantumGPT",
+        "Wave102ModelConfig",
+        "Wave102QuantumBlock",
+        "Wave102XLAAndLoopedQuantumGPT",
+        "compliance_g4_probe",
+    ),
 }
 _SYMBOL_TO_MODULE: dict[str, str] = {
     sym: mod for mod, syms in _LAZY_MODULE_EXPORTS.items() for sym in syms
@@ -423,4 +433,12 @@ __all__ = [
     "Wave96QuantumSpeedrunGPT",
     "WindowMode",
     "compute_wave96_doc_ids",
+    "VALID_MLP_MODES",
+    "VALID_TOPOLOGY_MODES",
+    "Wave102LoopStepPhaseConditioner",
+    "Wave102LoopedQuantumGPT",
+    "Wave102ModelConfig",
+    "Wave102QuantumBlock",
+    "Wave102XLAAndLoopedQuantumGPT",
+    "compliance_g4_probe",
 ]

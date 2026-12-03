@@ -108,6 +108,13 @@ def build_code_bundle_b64(
             "examples/11_fineweb_100m_multiepoch_gpu_tpu.py",
             "scripts/pure_density_matrix_bench.py",
             "scripts/factored_kraus_density_bench.py",
+            "scripts/run_wave103_jax_pallas_scaling.py",
+            "scripts/eval_wave103_jax_tpu.py",
+            "scripts/eval_wave103_downstream_and_ttt.py",
+            "scripts/eval_downstream_ar.py",
+            "scripts/eval_wave102_test_time_and_downstream.py",
+            "scripts/bench_wave104_v5e1_gate.py",
+            "scripts/bench_wave105_v5e1_gate.py",
         ]
     merged_paths = list(dict.fromkeys(list(include_paths) + list(extra_paths or [])))
     buf = io.BytesIO()

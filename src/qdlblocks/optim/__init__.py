@@ -54,6 +54,18 @@ from .wave96_optimizers import (
     partition_wave96_parameters,
     wrap_wave96_phases_,
 )
+from .wave102_xla_optimizers import (
+    Wave102CPUEmaOffloader,
+    Wave102OptimConfig,
+    Wave102XLAStiefelMuon,
+    blend_wave102_spectral_soup,
+    build_wave102_xla_optimizers,
+    compute_beta_lr_multiplier,
+    partition_wave102_parameters,
+    preallocate_optimizer_buffers_,
+    step_optimizers_in_graph_,
+    wrap_wave102_phases_,
+)
 
 __all__ = [
     "DEFAULT_BATCH_GRAM_MUON_LR",
@@ -100,6 +112,16 @@ __all__ = [
     "build_wave96_optimizers",
     "partition_wave96_parameters",
     "wrap_wave96_phases_",
+    "Wave102CPUEmaOffloader",
+    "Wave102OptimConfig",
+    "Wave102XLAStiefelMuon",
+    "blend_wave102_spectral_soup",
+    "build_wave102_xla_optimizers",
+    "compute_beta_lr_multiplier",
+    "partition_wave102_parameters",
+    "preallocate_optimizer_buffers_",
+    "step_optimizers_in_graph_",
+    "wrap_wave102_phases_",
 ]
 
 

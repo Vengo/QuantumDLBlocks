@@ -91,6 +91,10 @@ from .wave96_sparse_bd_attn_custom_op import (
     Wave96SparseBDMode,
     wave96_sparse_bd_attn,
 )
+from .tpu_pallas_born_attn import (
+    TpuBornAttnConfig,
+    tpu_flash_born_attention,
+)
 
 __all__ = [
     "BornDocSWAttnConfig",
@@ -166,4 +170,6 @@ __all__ = [
     "Wave96SparseBDAttnConfig",
     "Wave96SparseBDMode",
     "wave96_sparse_bd_attn",
+    "TpuBornAttnConfig",
+    "tpu_flash_born_attention",
 ]

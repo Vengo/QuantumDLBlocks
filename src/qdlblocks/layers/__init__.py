@@ -400,6 +400,10 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "sample_middle_band_timesteps",
         "sample_uniform_bd_timesteps",
     ),
+    ".wave102_unbounded_factored_readout": (
+        "FactoredReadoutConfig",
+        "Wave102UnboundedFactoredReadout",
+    ),
 }
 _SYMBOL_TO_MODULE: dict[str, str] = {
     sym: mod for mod, syms in _LAZY_MODULE_EXPORTS.items() for sym in syms
@@ -739,6 +743,8 @@ __all__ = [
     "run_sparse_joint_step",
     "sample_middle_band_timesteps",
     "sample_uniform_bd_timesteps",
+    "FactoredReadoutConfig",
+    "Wave102UnboundedFactoredReadout",
 ]
 
 
