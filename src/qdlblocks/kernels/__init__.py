@@ -95,6 +95,11 @@ from .tpu_pallas_born_attn import (
     TpuBornAttnConfig,
     tpu_flash_born_attention,
 )
+from .wave110_triton_quartic_born_attn import (
+    TritonQuarticBornConfig,
+    W110_TRITON_BORN_EPS,
+    triton_quartic_born_attn,
+)
 
 __all__ = [
     "BornDocSWAttnConfig",
@@ -172,4 +177,7 @@ __all__ = [
     "wave96_sparse_bd_attn",
     "TpuBornAttnConfig",
     "tpu_flash_born_attention",
+    "TritonQuarticBornConfig",
+    "W110_TRITON_BORN_EPS",
+    "triton_quartic_born_attn",
 ]

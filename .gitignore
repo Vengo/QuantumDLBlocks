@@ -13,6 +13,7 @@ lib/
 lib64/
 parts/
 results/model_cards
+results/model_cards/*.json
 sdist/
 var/
 wheels/

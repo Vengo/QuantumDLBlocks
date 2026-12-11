@@ -115,6 +115,14 @@ def build_code_bundle_b64(
             "scripts/eval_wave102_test_time_and_downstream.py",
             "scripts/bench_wave104_v5e1_gate.py",
             "scripts/bench_wave105_v5e1_gate.py",
+            "scripts/eval_wave105_jax_tpu.py",
+            "scripts/bench_wave106_v5e1_gate.py",
+            "scripts/run_wave106_jax_scaling.py",
+            "scripts/eval_wave106_jax_tpu.py",
+            "scripts/bench_wave107_v5e1_gate.py",
+            "scripts/run_wave109_scaling.py",
+            "scripts/run_wave110_v6e1_ablations.py",
+            "scripts/run_wave112_ablations.py",
         ]
     merged_paths = list(dict.fromkeys(list(include_paths) + list(extra_paths or [])))
     buf = io.BytesIO()

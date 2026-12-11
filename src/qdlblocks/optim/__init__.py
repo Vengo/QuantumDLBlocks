@@ -66,6 +66,13 @@ from .wave102_xla_optimizers import (
     step_optimizers_in_graph_,
     wrap_wave102_phases_,
 )
+from .wave110_cuda_riemannian_muon import (
+    Wave110CudaAsyncManifoldEma,
+    Wave110CudaOptimConfig,
+    Wave110CudaRiemannianOptimizer,
+    partition_wave110_cuda_params,
+    resolve_wave110_cuda_lrs,
+)
 
 __all__ = [
     "DEFAULT_BATCH_GRAM_MUON_LR",
@@ -122,6 +129,11 @@ __all__ = [
     "preallocate_optimizer_buffers_",
     "step_optimizers_in_graph_",
     "wrap_wave102_phases_",
+    "Wave110CudaAsyncManifoldEma",
+    "Wave110CudaOptimConfig",
+    "Wave110CudaRiemannianOptimizer",
+    "partition_wave110_cuda_params",
+    "resolve_wave110_cuda_lrs",
 ]
 
 

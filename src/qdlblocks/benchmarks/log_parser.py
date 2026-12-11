@@ -41,6 +41,7 @@ from qdlblocks.benchmarks.log_regex_and_meta import (
     ARCH_PARAMS_RE,
     ARCH_READOUT_MODE_RE,
     ARCH_SEED_RE,
+    DONE_TAIL_RE,
     EVAL_RE,
     HYPOTHESIS_INLINE_RE,
     HYPOTHESIS_LINE_RE,
@@ -53,6 +54,9 @@ from qdlblocks.benchmarks.log_regex_and_meta import (
     TASK_DOMAIN_INLINE_RE,
     TASK_DOMAIN_LINE_RE,
     _parse_json_metadata,
+    merge_intent_metadata_into_meta,
+    parse_stdout_evals,
+    parse_stdout_steps,
 )
 from qdlblocks.benchmarks.model_card import infer_wave_id_and_num
 
@@ -129,6 +133,8 @@ def _parse_steps(log_text: str, peak_tflops: float, total_steps_hint: int | None
                 "hfu_pct": round(100.0 * hw_tflops / peak_tflops, 2),
             }
         )
+    if not steps:
+        return parse_stdout_steps(log_text, peak_tflops, tot_st, ANALYTICAL_FLOPS_PER_TOK, HARDWARE_FLOPS_PER_TOK)
     return steps
 
 
@@ -250,6 +256,9 @@ def _parse_evals(
                     "eval_scope": m.group(3).strip(),
                 }
             )
+    if not evals:
+        evals.extend(parse_stdout_evals(log_text, extra_by_step, dict_seq_len, avg_tps))
+        seen_eval_steps.update(int(ev["step"]) for ev in evals)
 
     for item in eval_items:
         if not isinstance(item, dict) or ("val_ce" not in item and "effective_val_ce" not in item):
@@ -322,6 +331,7 @@ def parse_log_metrics(
 ) -> dict[str, Any]:
     """Parse training log lines and optional results JSON into a normalized run payload."""
     meta = _parse_json_metadata(results_json)
+    merge_intent_metadata_into_meta(meta, log_text)
     eval_items = meta["eval_items"]
 
     steps = _parse_steps(log_text, peak_tflops, meta["total_steps"])
@@ -356,9 +366,11 @@ def parse_log_metrics(
     dict_embed_dim = meta["embed_dim"]
     dict_num_layers = meta["num_layers"]
     dict_params_m = meta["params_m"]
+    explicit_embed_dim = int(m_embed.group(1)) if m_embed else dict_embed_dim
+    explicit_num_layers = int(m_layers.group(1)) if m_layers else dict_num_layers
     seed_dim = int(m_seed.group(1)) if m_seed else (dict_embed_dim if dict_embed_dim is not None else 128)
-    embed_dim = int(m_embed.group(1)) if m_embed else (dict_embed_dim if dict_embed_dim is not None else 1024)
-    num_layers = int(m_layers.group(1)) if m_layers else (dict_num_layers if dict_num_layers is not None else 6)
+    embed_dim = explicit_embed_dim if explicit_embed_dim is not None else 1024
+    num_layers = explicit_num_layers if explicit_num_layers is not None else 6
     readout_mode_raw = m_rmode.group(1).strip() if m_rmode else "tied_stiefel"
     dff_raw = m_dff.group(1).strip() if m_dff else "1536x2"
     overcomplete_two_beam = any(
@@ -460,7 +472,7 @@ def parse_log_metrics(
     date_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
     tail_log_lines = [ln.strip() for ln in log_text.splitlines() if ln.strip()][-5:]
-    log_tail_done = any("COMPLETED" in ln for ln in tail_log_lines)
+    log_tail_done = any(DONE_TAIL_RE.search(ln) for ln in tail_log_lines)
     if isinstance(results_json, dict) and "completed" in results_json and not bool(results_json["completed"]):
         completed = log_tail_done
     else:
@@ -679,6 +691,11 @@ def parse_log_metrics(
         "num_layers": num_layers,
         "batch_size": meta["batch_size"] or 16,
         "seq_len": meta["seq_len"] or 512,
+        "explicit_embed_dim": explicit_embed_dim,
+        "explicit_num_layers": explicit_num_layers,
+        "explicit_batch_size": meta["batch_size"],
+        "explicit_seq_len": meta["seq_len"],
+        "explicit_active_dense": meta["active_dense_m"],
         "readout_mode": readout_mode_raw,
         "d_ff": dff_display,
         "overcomplete_frame": overcomplete_frame or overcomplete_two_beam,
@@ -764,8 +781,8 @@ def build_catalog_entry(
 
     repo = canonical_repo_name(spec.repo or run_obj.get("repo") or (model_card or {}).get("repo") or DEFAULT_REPO)
     seed_dim = int(run_obj.get("seed_dim", 128)) if has_log_data else int(mc_arch.get("seed_dim", run_obj.get("seed_dim", 128)))
-    embed_dim = int(run_obj.get("embed_dim", 1024)) if has_log_data else int(mc_arch.get("embed_dim", run_obj.get("embed_dim", 1024)))
-    num_layers = int(run_obj.get("num_layers", 6)) if has_log_data else int(mc_arch.get("num_layers", run_obj.get("num_layers", 6)))
+    embed_dim = int(run_obj["explicit_embed_dim"]) if run_obj.get("explicit_embed_dim") else int(mc_arch.get("embed_dim") or run_obj.get("embed_dim", 1024))
+    num_layers = int(run_obj["explicit_num_layers"]) if run_obj.get("explicit_num_layers") else int(mc_arch.get("num_layers") or run_obj.get("num_layers", 6))
     readout_mode = (
         str(run_obj.get("readout_mode", "tied_stiefel"))
         if has_log_data
@@ -781,7 +798,9 @@ def build_catalog_entry(
         params_m = float(mc_arch["params_M"])
 
     active_dense_m = float(
-        run_obj.get("active_dense_params_M")
+        run_obj.get("explicit_active_dense")
+        or (mc_arch.get("active_dense_params_M") if abs(float(run_obj.get("params_M", DEFAULT_PARAMS_M)) - DEFAULT_PARAMS_M) < 1e-3 else None)
+        or run_obj.get("active_dense_params_M")
         or mc_arch.get("active_dense_params_M")
         or infer_active_dense_params_m(key, {**run_obj, "params_M": params_m, "label": spec.label}, model_card)
     )
@@ -915,8 +934,8 @@ def build_catalog_entry(
         "seed_dim": seed_dim,
         "embed_dim": embed_dim,
         "num_layers": num_layers,
-        "batch_size": int(mc_dab.get("batch_size") or run_obj.get("batch_size", 16)),
-        "seq_len": int(mc_dab.get("seq_len_train") or run_obj.get("seq_len", 512)),
+        "batch_size": int(run_obj["explicit_batch_size"]) if run_obj.get("explicit_batch_size") else int(mc_dab.get("batch_size") or run_obj.get("batch_size", 16)),
+        "seq_len": int(run_obj["explicit_seq_len"]) if run_obj.get("explicit_seq_len") else int(mc_dab.get("seq_len_train") or run_obj.get("seq_len", 512)),
         "readout_mode": readout_mode,
         "d_ff": d_ff,
         "overcomplete_frame": bool(mc_arch.get("overcomplete_frame", run_obj.get("overcomplete_frame", False))),

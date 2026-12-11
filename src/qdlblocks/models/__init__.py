@@ -235,6 +235,18 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "Wave102XLAAndLoopedQuantumGPT",
         "compliance_g4_probe",
     ),
+    ".wave110_cuda_quantum_gpt": (
+        "Wave110CudaA2S2Readout",
+        "Wave110CudaBlock",
+        "Wave110CudaModelConfig",
+        "Wave110CudaQuantumGPT",
+        "Wave110CudaReadoutConfig",
+        "apply_su2_cayley_mirror_skip_torch",
+        "compute_capped_beta_eff_torch",
+        "init_wave110_cuda_model",
+        "measure_wave110_cuda_int8_reload_delta",
+        "save_wave110_cuda_checkpoint",
+    ),
 }
 _SYMBOL_TO_MODULE: dict[str, str] = {
     sym: mod for mod, syms in _LAZY_MODULE_EXPORTS.items() for sym in syms

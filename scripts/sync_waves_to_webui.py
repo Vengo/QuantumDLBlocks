@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Normalize and sync all Waves 18–29, Vision Ablations, and Plans 013–045 into SQLite & WebUI.
+"""Normalize and sync all Waves 18+ (including W100+), Vision Ablations, and Micro-Verifications into SQLite & WebUI.
 
-Implements Experiment Plan 044 (`Build-Before-Launch` Script):
+Implements Experiment Plan 044 (`Build-Before-Launch` Script) & Milestone M2 visibility fixes:
 - Calls `ingest_all_waves_and_verifications()` to repair `ModelCard v1.0` files in `.cache/model_cards/`,
   backfill missing `.log` files in `.cache/live_logs/`, and upsert all runs into `.cache/benchmarks.db`.
+- Optionally runs `collect_snapshot(skip_remote_poll=True)` when using the default cache or `--configs-dir`
+  so `configs/wave*_fleet.json` manifests, `session_queue`, and `.cache/live_logs/latest_snapshot.json`
+  stay synchronized without affecting isolated `tmp_path` test runs.
 - Prints a Markdown summary table across `runs_catalog` (Full FineWeb), `fineweb_edu_catalog`
-  (`Waves 18–29`), and `micro_runs_catalog` (`Plans 013–045` & Vision Ablations).
+  (`Waves 18–39`), and `micro_runs_catalog` (`Plans 013+` & Vision Ablations).
 - Saves `.cache/webui_wave_sync_report.json` and optionally triggers `POST http://127.0.0.1:8765/api/reload`.
 """
 
@@ -27,7 +30,13 @@ os.environ.setdefault("QDL_SLIM_SERVER", "1")
 
 from qdlblocks.benchmarks.db import DEFAULT_DB_PATH, BenchmarkSQLiteDB
 from qdlblocks.benchmarks.db_unified import DEFAULT_MODULAR_DB_PATH, sync_modular_sqlite_db
-from qdlblocks.benchmarks.model_card import DEFAULT_DATA_DIR, DEFAULT_LIVE_LOGS_DIR, DEFAULT_MODEL_CARDS_DIR
+from qdlblocks.benchmarks.model_card import (
+    DEFAULT_CONFIGS_DIR,
+    DEFAULT_DATA_DIR,
+    DEFAULT_LIVE_LOGS_DIR,
+    DEFAULT_MODEL_CARDS_DIR,
+)
+from qdlblocks.benchmarks.snapshot_collector import collect_snapshot
 from qdlblocks.benchmarks.wave_ingestor import ingest_all_waves_and_verifications
 
 
@@ -42,6 +51,7 @@ class SyncWavesConfig:
     cache_dir: str = str(DEFAULT_DATA_DIR)
     live_logs_dir: str = str(DEFAULT_LIVE_LOGS_DIR)
     model_cards_dir: str = str(DEFAULT_MODEL_CARDS_DIR)
+    configs_dir: str = ""
     modular_db_path: str = str(DEFAULT_MODULAR_DB_PATH)
     sync_modular: bool = True
     report_json: str = str(DEFAULT_DATA_DIR / "webui_wave_sync_report.json")
@@ -112,7 +122,7 @@ def format_catalog_summary_markdown(snapshot: dict[str, Any], sync_stats: dict[s
 
 
 def run_wave_sync(cfg: SyncWavesConfig) -> dict[str, Any]:
-    """Execute full Wave 18–39 + Micro-Verification + optional `quantum_dl_modular` ingestion."""
+    """Execute full Wave 18+ + Micro-Verification + optional `quantum_dl_modular` & fleet-manifest sync."""
     db = BenchmarkSQLiteDB(Path(cfg.db_path))
     try:
         sync_stats = ingest_all_waves_and_verifications(
@@ -131,9 +141,32 @@ def run_wave_sync(cfg: SyncWavesConfig) -> dict[str, Any]:
     finally:
         db.close()
 
+    is_default_cache = Path(cfg.cache_dir).resolve() == DEFAULT_DATA_DIR.resolve()
+    eff_configs_dir = (
+        Path(cfg.configs_dir)
+        if cfg.configs_dir
+        else (DEFAULT_CONFIGS_DIR if is_default_cache else None)
+    )
+    if eff_configs_dir is not None:
+        snapshot = collect_snapshot(
+            skip_remote_poll=True,
+            configs_dir=eff_configs_dir,
+            model_cards_dir=Path(cfg.model_cards_dir),
+            live_logs_dir=Path(cfg.live_logs_dir),
+            include_historical_specs=is_default_cache,
+            db_path=Path(cfg.db_path),
+        )
+        sync_stats["snapshot_sync"] = {
+            "configs_dir": str(eff_configs_dir),
+            "runs_catalog_count": len(snapshot.get("runs_catalog", [])),
+            "updated_at": snapshot.get("updated_at"),
+        }
+
     reload_res = trigger_webui_reload(cfg.reload_url, timeout_s=cfg.reload_timeout_s) if cfg.trigger_reload else {"triggered": False}
     md_summary = format_catalog_summary_markdown(snapshot, sync_stats)
     print(md_summary)
+    if cfg.trigger_reload:
+        print(f"- **WebUI Reload (`{cfg.reload_url}`)**: `{json.dumps(reload_res)}`")
 
     edu_cat = snapshot.get("fineweb_edu_catalog", [])
     report = {
@@ -162,11 +195,12 @@ def run_wave_sync(cfg: SyncWavesConfig) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> SyncWavesConfig:
     """Parse CLI arguments into `SyncWavesConfig`."""
-    p = argparse.ArgumentParser(description="Sync Waves 18–39, micro-verifications, and quantum_dl_modular into SQLite & WebUI.")
+    p = argparse.ArgumentParser(description="Sync Waves 18+, micro-verifications, and quantum_dl_modular into SQLite & WebUI.")
     p.add_argument("--db-path", type=str, default=str(DEFAULT_DB_PATH))
     p.add_argument("--cache-dir", type=str, default=str(DEFAULT_DATA_DIR))
     p.add_argument("--live-logs-dir", type=str, default=str(DEFAULT_LIVE_LOGS_DIR))
     p.add_argument("--model-cards-dir", type=str, default=str(DEFAULT_MODEL_CARDS_DIR))
+    p.add_argument("--configs-dir", type=str, default="", help="Optional configs/ directory for fleet manifest snapshot sync.")
     p.add_argument("--modular-db", type=str, default=str(DEFAULT_MODULAR_DB_PATH), help="Path to quantum_dl_modular/.cache/benchmarks.db")
     p.add_argument("--no-modular", action="store_true", help="Skip importing quantum_dl_modular SQLite runs.")
     p.add_argument("--report-json", type=str, default=str(DEFAULT_DATA_DIR / "webui_wave_sync_report.json"))
@@ -179,6 +213,7 @@ def parse_args(argv: list[str] | None = None) -> SyncWavesConfig:
         cache_dir=ns.cache_dir,
         live_logs_dir=ns.live_logs_dir,
         model_cards_dir=ns.model_cards_dir,
+        configs_dir=ns.configs_dir,
         modular_db_path=ns.modular_db,
         sync_modular=not bool(ns.no_modular),
         report_json=ns.report_json,
