@@ -247,6 +247,14 @@ _LAZY_MODULE_EXPORTS: dict[str, tuple[str, ...]] = {
         "measure_wave110_cuda_int8_reload_delta",
         "save_wave110_cuda_checkpoint",
     ),
+    ".option2_density_highway_gpt": (
+        "Option2DensityHighwayConfig",
+        "Option2DensityHighwayGPT",
+        "Option2OptimizerConfig",
+        "ReadoutKind",
+        "build_option2_optimizers",
+        "partition_option2_parameters",
+    ),
 }
 _SYMBOL_TO_MODULE: dict[str, str] = {
     sym: mod for mod, syms in _LAZY_MODULE_EXPORTS.items() for sym in syms
@@ -453,4 +461,10 @@ __all__ = [
     "Wave102QuantumBlock",
     "Wave102XLAAndLoopedQuantumGPT",
     "compliance_g4_probe",
+    "Option2DensityHighwayConfig",
+    "Option2DensityHighwayGPT",
+    "Option2OptimizerConfig",
+    "ReadoutKind",
+    "build_option2_optimizers",
+    "partition_option2_parameters",
 ]

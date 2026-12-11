@@ -151,9 +151,24 @@ def query_colab_account_status(skip_subprocess: bool = False, force_refresh: boo
         res_sess = subprocess.run([colab_bin, "sessions"], text=True, capture_output=True, timeout=12)
         out_sess = (res_sess.stdout or "") + "\n" + (res_sess.stderr or "")
         if "No active sessions found" not in out_sess:
-            for s_cand in KNOWN_COLAB_SESSION_CANDIDATES:
-                if s_cand in out_sess and s_cand not in assigned:
+            candidates = list(KNOWN_COLAB_SESSION_CANDIDATES)
+            sess_file = Path.home() / ".config" / "colab-cli" / "sessions.json"
+            if sess_file.exists():
+                try:
+                    sess_data = json.loads(sess_file.read_text(encoding="utf-8"))
+                    if isinstance(sess_data, dict):
+                        for s_key in sess_data:
+                            s_str = str(s_key).strip()
+                            if s_str and s_str not in candidates:
+                                candidates.append(s_str)
+                except Exception:
+                    pass
+            for s_cand in candidates:
+                if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(s_cand)}(?![A-Za-z0-9_.-])", out_sess) and s_cand not in assigned:
                     assigned.append(s_cand)
+            for s_parsed in re.findall(r"^\s*\[([A-Za-z0-9_.-]+)\]\s+\S+", out_sess, flags=re.MULTILINE):
+                if s_parsed not in ("colab", "?") and s_parsed not in assigned:
+                    assigned.append(s_parsed)
     except Exception:
         pass
     try:
