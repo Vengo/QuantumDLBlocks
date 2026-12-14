@@ -654,10 +654,12 @@ def _eager_op26_gdn2_chunk64(
     sc_l = gamma_mat * (off[:, None] > off[None, :]).to(torch.float32)
     l_r, l_i = ek_r * sc_l, ek_i * sc_l
 
-    top, bot = torch.cat((eye_c + l_r, -l_i), dim=-1), torch.cat((l_i, eye_c + l_r), dim=-1)
-    eye_2c = torch.eye(2 * c_sz, device=q_ri.device, dtype=torch.float32)
-    twy_2c = torch.linalg.solve(torch.cat((top, bot), dim=-2), eye_2c.expand(bh_tot, n_c, 2 * c_sz, 2 * c_sz))
-    twy_r, twy_i = twy_2c[:, :, :c_sz, :c_sz], twy_2c[:, :, c_sz:, :c_sz]
+    # `(I + L_r) + i L_i` is unit lower-triangular; solve_triangular uses cuBLAS
+    # instead of MAGMA's batched LU (which hits illegal memory access on sm_75 / CUDA 13).
+    l_cplx = torch.complex(eye_c + l_r, l_i)
+    eye_cplx = torch.complex(eye_c, torch.zeros_like(eye_c)).expand(bh_tot, n_c, c_sz, c_sz).contiguous()
+    twy_cplx = torch.linalg.solve_triangular(l_cplx, eye_cplx, upper=False, unitriangular=True)
+    twy_r, twy_i = twy_cplx.real, twy_cplx.imag
 
     ed_r, ed_i = ec_r * delta.unsqueeze(-1), -ec_i * delta.unsqueeze(-1)
     u_r = torch.matmul(twy_r, zc_r) - torch.matmul(twy_i, zc_i)
