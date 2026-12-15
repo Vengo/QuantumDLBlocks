@@ -99,6 +99,16 @@ from qdlblocks_jax.wave114_speed_model import (  # noqa: E402
     save_wave114_checkpoint_as_torch_pt,
     wave114_forward_loss_from_hoisted,
 )
+from qdlblocks_jax.wave116_schedules import (  # noqa: E402
+    WAVE116_DEFAULT_DECAY_SHAPE,
+    WAVE116_DEFAULT_LR_SCALE_MODE,
+    WAVE116_VALID_DECAY_SHAPES,
+    WAVE116_VALID_LR_SCALE_MODES,
+    Wave116ScheduleConfig,
+    compute_wave116_lr_mult,
+    parse_wave116_batch_stages,
+    resolve_wave116_step_bucket,
+)
 from scripts.run_wave103_jax_pallas_scaling import REP64K_CANONICAL_SEQ_LEN  # noqa: E402
 from scripts.run_wave106_jax_scaling import _sample_micro_batch_np  # noqa: E402
 from scripts.run_wave109_scaling import (  # noqa: E402
@@ -370,6 +380,12 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
         lr_scale_mode="coupled",
         window_stages=parse_window_stages(spec.window_stages),
     )
+    w116_sched_cfg = Wave116ScheduleConfig(
+        base=sched_cfg,
+        decay_shape=str(getattr(args, "decay_shape", WAVE116_DEFAULT_DECAY_SHAPE)),
+        lr_scale_mode=str(getattr(args, "lr_scale_mode", WAVE116_DEFAULT_LR_SCALE_MODE)),
+        batch_stages=parse_wave116_batch_stages(str(getattr(args, "batch_stages", ""))),
+    )
     init_win, init_pat = resolve_wave109_window_stage(0.0, sched_cfg, 256, "3:1")
     w114_eval = _build_w114_cfg(args, (False, 2, 2048, init_win, init_pat), float(args.mtp_weight))
     w109_eval = w114_eval.base.base.base
@@ -424,8 +440,8 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
 
     intent = ExperimentIntentSpec(
         run_key=spec.run_key,
-        wave_id="W114",
-        plan_id="EXPERIMENT_PLAN_133",
+        wave_id=str(args.wave_id),
+        plan_id=str(args.plan_id),
         task_domain="fineweb_speedrun",
         hypothesis_intent=f"Wave 114 {spec.num_layers}Lx{spec.d_c} gate={args.gate_mode} ent={args.entangler_mode}(m={args.bipartite_mat_dim}) wy={args.wy_mode} mb={spec.base_micro_batch}",
         architecture_summary=f"Wave114PallasBorn[{spec.num_layers}L,dc={spec.d_c},mlp={args.mlp_expansion},gate={args.gate_mode},ent={args.entangler_mode},wy={args.wy_mode}]",
@@ -465,7 +481,7 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
     try:
         while tokens_seen < spec.target_tokens and (spec.smoke_steps <= 0 or steps_ran < spec.smoke_steps):
             prog = float(tokens_seen) / float(max(1, spec.target_tokens))
-            mb, seq_t, ga, lr_scales_5d = resolve_wave109_step_bucket(tokens_seen, spec.target_tokens, sched_cfg)
+            mb, seq_t, ga, lr_scales_5d = resolve_wave116_step_bucket(tokens_seen, spec.target_tokens, w116_sched_cfg)
             win_cur, pat_cur = resolve_wave109_window_stage(prog, sched_cfg, 256, "3:1")
             need_refresh_cap = (not refreshed_2) and (prog >= max(0.05, float(args.emeans_refresh_tau) - 0.05))
             cap_k = 2 if ((not assigned_1) or need_refresh_cap) else 0
@@ -487,7 +503,7 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
 
             x_dev, y_dev, y_np = prefetcher.next_batch()
             step_toks = mb * seq_t * ga
-            lr_eff = compute_wave109_lr_mult(tokens_seen, spec.target_tokens, sched_cfg)
+            lr_eff = compute_wave116_lr_mult(tokens_seen, spec.target_tokens, w116_sched_cfg)
             beta_m = compute_token_beta_mult(tokens_seen, opt_cfg)  # type: ignore[arg-type]
             mtp_eff = compute_wave112_mtp_weight(
                 float(args.mtp_weight), tokens_seen, spec.target_tokens, float(args.wsd_cooldown_frac), str(args.mtp_decay_mode)
@@ -627,7 +643,7 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
     logger.log_eval(step, {**ema_final, "tokens_M": tokens_seen / 1.0e6, "eval_scope": "rep64k", "tok_per_s": steady_tps})
     res = {
         "run_key": spec.run_key,
-        "wave": "W114",
+        "wave": str(args.wave_id),
         "device_kind": dk,
         "skip_mode": str(args.skip_mode),
         "entangler_mode": str(args.entangler_mode),
@@ -642,6 +658,9 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
         "adam_lr": float(args.adam_lr),
         "muon_wd": float(args.muon_wd),
         "wsd_cooldown_frac": float(args.wsd_cooldown_frac),
+        "decay_shape": str(w116_sched_cfg.decay_shape),
+        "lr_scale_mode": str(w116_sched_cfg.lr_scale_mode),
+        "batch_stages": str(getattr(args, "batch_stages", "")),
         "emeans_refresh_tau": float(args.emeans_refresh_tau),
         "tokens_seen": int(tokens_seen),
         "steps": int(step),
@@ -673,6 +692,8 @@ def main() -> None:
     """CLI entrypoint for Wave 114 MFU profiler & speed-to-`3.280` ablation runs."""
     ap = argparse.ArgumentParser(description="Wave 114 Unified Speed-to-3.280 TPU Profiler & Ablation Runner")
     ap.add_argument("--run-key", type=str, required=True)
+    ap.add_argument("--wave-id", type=str, default="W114")
+    ap.add_argument("--plan-id", type=str, default="EXPERIMENT_PLAN_133")
     ap.add_argument("--num-layers", type=int, default=6)
     ap.add_argument("--d-c", type=int, default=1024)
     ap.add_argument("--n-heads", type=int, default=16)
@@ -690,6 +711,9 @@ def main() -> None:
     ap.add_argument("--adam-lr", type=float, default=WAVE112_DEFAULT_ADAM_LR)
     ap.add_argument("--muon-wd", type=float, default=WAVE112_DEFAULT_MUON_WD)
     ap.add_argument("--wsd-cooldown-frac", type=float, default=WAVE112_DEFAULT_WSD_COOLDOWN_FRAC)
+    ap.add_argument("--decay-shape", type=str, default=WAVE116_DEFAULT_DECAY_SHAPE, choices=WAVE116_VALID_DECAY_SHAPES)
+    ap.add_argument("--lr-scale-mode", type=str, default=WAVE116_DEFAULT_LR_SCALE_MODE, choices=WAVE116_VALID_LR_SCALE_MODES)
+    ap.add_argument("--batch-stages", type=str, default="")
     ap.add_argument("--emeans-refresh-tau", type=float, default=WAVE112_DEFAULT_EMEANS_REFRESH_TAU)
     ap.add_argument("--base-micro-batch", type=int, default=4)
     ap.add_argument("--target-tokens", type=int, default=250_000_000)

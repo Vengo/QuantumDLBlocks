@@ -70,3 +70,48 @@ Defined at top of `src/qdlblocks_jax/wave114_speed_model.py`, `src/qdlblocks/mod
 - **`Nice-to-Have` Scripts (Surfaced to User at Launch)**:
   1. `scripts/compare_loss_surface_deltas.py`: Side-by-side markdown diff of two FP32 loss-surface JSON reports (`B0` vs `B1`/`B2`/`B3`), highlighting per-group `w_rms`, `Mean Curv`, `OBD Sal`, and `dCE(0.02)` deltas automatically.
   2. `scripts/profile_jax_step_ops.py`: Reusable JAX XLA op-breakdown timer comparing `forward`, `readout`, `backward`, and `optimizer` wall-clock fractions across any Wave 109–114 architecture on `V5E1`/`V6E1`.
+
+---
+
+## 6. Certified Wave 114 Results & Speed-to-`3.280` Synthesis (`2026-12-11`)
+
+All experiments ran on `2× TPU v5e-1` (`V6E1` timed out at `180s` via `scripts/provision_tpu_with_fallback.py`, falling back cleanly to `V5E1` in `3.3s/slot`; `.cache/w114_provision_report.json`). All `4` arms completed `250.09M` tokens with **`0` NaN/skipped steps**, **`INT8_DELTA == 0.00e+00`**, and strict Step-0 zero-data-peek legality (`11.0268`), and both TPUs were terminated immediately upon checkpoint harvest (`colab sessions == 0`).
+
+### 6.1 Step 2 Micro-Batch MFU Profiler (`mb in {2, 4, 8}`, `V5E1`)
+Contrary to the initial HBM-headroom hypothesis, **`mb = 2` is strictly VMEM-optimal on `TPU v5e-1`**:
+- **`6L×1024 (mlp=4.0)`** (`.cache/live_logs/w114_bench_6l1024_mb_results.json`): **`mb = 2` = `31,756.7 tok/s` (`35.26%` MFU, `2.47 GB`)** beats `mb = 4` (`28,683.6 tok/s`, `31.85%` MFU, `3.65 GB`) by **`+10.7%`** (`mb = 8` compile-OOMs at `18.47 GB` due to XLA VMEM/HBM spills).
+- **`8L×1024 (mlp=3.0)`** (`.cache/live_logs/w114_bench_8l1024_mlp3_mb_results.json`): **`mb = 2` = `28,190.0 tok/s` (`34.61%` MFU, `2.67 GB`)** beats `mb = 4` (`25,356.4 tok/s`, `31.13%` MFU, `3.89 GB`) by **`+11.2%`** (`mb = 8` compile-OOMs at `22.42 GB`).
+
+### 6.2 Certified 4-Arm `250.09M` Official `10.49M` FineWeb Shard-0 Leaderboard (`mb = 2`, `0` NaN Skips)
+
+All **three** orthogonal ablations (`B1`, `B2`, `B3`) independently beat `B0` Control on full Official `10,485,760`-token FineWeb Shard-0 (`INT8_DELTA == 0.00e+00`):
+
+| Arm Key | Arch / Recipe | `Rep64K` EMA | **Official `10.49M` CE** | Delta vs `B0` | PPL | Top-1 | TPU Steady `tok/s` (MFU) | Wall-Clock (`s`) | CUDA Eval `tok/s` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`w114_b0_6l1024_ctrl_250m`** | `6L×1024 mlp=4.0`, `gate=legacy`, `ent=su2` | `3.6517` | `3.646775` | baseline | `38.35` | `34.64%` | `31,681` (`35.65%`) | `8,641s` | `19,942` |
+| **`w114_b1_6l1024_gate_damped_250m`** | `6L×1024 mlp=4.0`, **`gate=damped`**, `ent=su2` | `3.6434` | **`3.638881`** | **`-0.007894`** | `38.05` | `34.69%` | `31,674` (`35.65%`, `0.0%`) | `8,638s` (`-0.04%`) | `19,920` |
+| **`w114_b2_6l1024_ent_none_250m`** | `6L×1024 mlp=4.0`, `gate=legacy`, **`ent=none`** | `3.6469` | **`3.645342`** | **`-0.001433`** | `38.30` | `34.65%` | **`35,737` (`40.22%`, `+12.8%`)** | **`7,732s` (`-10.5%`)** | **`22,726` (`+14.0%`)** |
+| **`w114_b3_8l1024_mlp3_250m`** | **`8L×1024 mlp=3.0`**, `gate=legacy`, `ent=su2` | **`3.6412`** | **`3.638668`** | **`-0.008107`** | **`38.04`** | **`34.75%`** | `27,509` (`34.39%`, `-13.2%`) | `9,918s` (`+14.8%`) | `17,207` |
+
+- **Official `10.49M` reports**: `.cache/diagnostics/w114_b0_b2_official10m_eval.json`, `.cache/diagnostics/w114_b1_b3_official10m_eval.json`.
+
+### 6.3 Certified FP32 Loss-Surface & Weight-Norm Audits (Local `RTX 5060 Ti`, `0 CU`)
+
+| Arm | FP32 `probe_CE` | `Tr(H)` | `mean_curv` | `lambda_max` | `skips_highways` `OBD` / `dCE` | `read_in_ve` `dCE` | `entangler` `OBD` / `dCE` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`B0` Control** | `3.5807` | `4,883.6` | `1.83e-5` | `16.2` | `10.899` / `+0.00394` | `+0.00033` | `0.106` / `+0.00001` |
+| **`B1` (`gate=damped`)** | **`3.5647`** (`-0.0160`) | `5,283.1` | `1.99e-5` | **`11.0`** (`-32%`) | **`6.464` / `+0.00205`** (`-41%`/`-48%`) | **`+0.00001`** (`33×` lower!) | `0.083` / `+0.00000` |
+| **`B2` (`ent=none`)** | `3.5738` (`-0.0069`) | `4,894.7` | `1.84e-5` | `14.3` (`-12%`) | `14.095` / `+0.00502` | `+0.00004` | pruned (`0`) |
+| **`B3` (`8L×1024 mlp=3.0`)** | `3.5736` (`-0.0071`) | **`3,972.4`** (`-19%`) | **`1.40e-5`** | `12.1` (`-25%`) | **`4.215` / `+0.00011`** | `+0.00046` | `0.085` / `-0.00001` |
+
+- **Direct `B0 -> B1` weight-norm verification**:
+  - `psi0_highway.theta_x0`: `rms 4.015 -> 1.180` (`3.40×` smaller), `max_abs 8.078 -> 2.494` (`3.24×` smaller).
+  - `ve_gate.weight`: `rms 0.720 -> 0.516` (`-28%`), `max_abs 3.625 -> 1.945` (`1.86×` smaller), cutting `read_in_ve dCE(0.02)` by **`33×`**.
+  - `attn_gate.weight`: `max_abs 2.016 -> 1.313` (`6.14×` smaller effective logit after `1/sqrt(16) = 0.25` scaling).
+- **Entangler saliency confirmation**: Both `6L×1024` (`B0: OBD = 0.106, dCE = +0.00001`) and `8L×1024` (`B3: OBD = 0.085, dCE = -0.00001`) show a dead `1×(32×32)` entangler, proving `entangler_mode="none"` applies equally to **`8L×1024 (mlp=3.0)`** for a projected `+13%–15%` speedup (`27.5k -> ~31.3–31.6k tok/s`).
+- **Diagnostic reports**: `.cache/diagnostics/w114_b0_b2_loss_surface.json`, `.cache/diagnostics/w114_b3_loss_surface.json`.
+
+### 6.4 Wave 115 Speed-to-`3.280` Flagship Projections (Single `V5E1` VM, Zero Handoff!)
+Combining the certified Wave 114 wins (`mb=2`, `gate=damped`, `ent=none`) with Wave 113 `P4` continuous carry (`-0.0102` on `6L`, `-0.0302` on `8L`, anchored to Wave 113 `6L×1024` `3.2366` at `3.20B` with Chinchilla `beta = 0.3339`):
+1. **Speed-First Stack (`6L×1024 mlp=4.0, gate=damped, ent=none, mb=2`)**: `35.74k tok/s` (`40.2%` MFU), `-0.0093` nats better than Wave 113 `6L×1024` → reaches `< 3.280` Official `10.49M` in **`~2.15B` tokens (`16.7h`) raw** or **`~1.98B` tokens (`15.4h`, ~`50 CU`) with `P4` carry** (down from `28.0h` / `3.20B` in Wave 113!).
+2. **Triple-Stack Iso-FLOP (`8L×1024 mlp=3.0, gate=damped, ent=none, mb=2`)**: projected `~31.3–31.6k tok/s` (`~39%` MFU), `~-0.017` nats better raw + `-0.030` `P4` carry (`4` global layers vs `3`) → reaches `< 3.280` Official `10.49M` in **`~1.55B–1.65B` tokens (`~14.0–14.6h`, ~`46 CU`) with `P4` carry**, and projects **`~3.21–3.22`** at `3.20B`!
