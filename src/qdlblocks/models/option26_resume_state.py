@@ -61,6 +61,9 @@ def save_option26_resume_state(
         "ema_state": ema_state,
         "untie_state": untie_ctrl.state_dict() if untie_ctrl is not None else None,
         "stream_cursors": list(getattr(streamer, "stream_cursors", [])),
+        "stream_advances": list(getattr(streamer, "stream_advances", [])),
+        "total_sampled_rows": int(getattr(streamer, "total_sampled_rows", 0)),
+        "bos_snapped_rows": int(getattr(streamer, "bos_snapped_rows", 0)),
         "progress": progress,
     }
     return _atomic_torch_save(blob, path)
@@ -106,6 +109,12 @@ def load_option26_resume_state(
         untie_ctrl.load_state_dict(blob["untie_state"])
     if blob.get("stream_cursors") and hasattr(streamer, "stream_cursors"):
         streamer.stream_cursors = list(blob["stream_cursors"])
+    if blob.get("stream_advances") and hasattr(streamer, "stream_advances"):
+        streamer.stream_advances = list(blob["stream_advances"])
+    if "total_sampled_rows" in blob and hasattr(streamer, "total_sampled_rows"):
+        streamer.total_sampled_rows = int(blob["total_sampled_rows"])
+    if "bos_snapped_rows" in blob and hasattr(streamer, "bos_snapped_rows"):
+        streamer.bos_snapped_rows = int(blob["bos_snapped_rows"])
     return dict(blob["progress"])
 
 

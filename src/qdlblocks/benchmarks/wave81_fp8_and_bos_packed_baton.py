@@ -260,9 +260,31 @@ class BOSAlignedMultiShardStreamer:
         # Evenly spaced multi-stream cursors across the full multi-shard corpus for BOS packing
         n_st = max(1, int(max_streams))
         stride = max(4096, self.total_tokens // n_st)
+        self.stream_stride: int = stride
         self.stream_cursors: list[int] = [(i * stride) % self.total_tokens for i in range(n_st)]
+        self.stream_advances: list[int] = [0] * n_st
         self.bos_snapped_rows: int = 0
         self.total_sampled_rows: int = 0
+
+    def corpus_coverage_stats(self) -> dict[str, Any]:
+        """Report per-stream cursor advance and detect whether any stream has overtaken its neighbor."""
+        n_st = max(1, len(self.stream_cursors))
+        advs = self.stream_advances if len(self.stream_advances) == n_st else [0] * n_st
+        tot_adv = int(sum(advs))
+        max_adv = int(max(advs)) if advs else 0
+        min_adv = int(min(advs)) if advs else 0
+        stride = max(1, int(self.stream_stride))
+        tot_tok = max(1, int(self.total_tokens))
+        return {
+            "total_corpus_tokens": int(self.total_tokens),
+            "num_streams": n_st,
+            "stream_stride_tokens": stride,
+            "min_stream_advance_tokens": min_adv,
+            "max_stream_advance_tokens": max_adv,
+            "total_cursor_advance_tokens": tot_adv,
+            "estimated_corpus_passes": round(float(tot_adv) / float(tot_tok), 4),
+            "stream_overlap_detected": bool(max_adv > stride),
+        }
 
     def _locate_shard_and_pos(self, global_pos: int) -> tuple[int, int]:
         """Map `global_pos` to `(shard_idx, local_pos)` (`<= 8` args)."""
@@ -318,18 +340,23 @@ class BOSAlignedMultiShardStreamer:
             self.bos_snapped_rows += int((chunk[:, 0] == FINEWEB_BOS_TOKEN_ID).sum().item())
             return chunk[:, :-1].contiguous(), chunk[:, 1:].contiguous(), s_idx
 
-        while len(self.stream_cursors) < bsz:
-            extra_idx = len(self.stream_cursors)
-            self.stream_cursors.append((extra_idx * 997_313) % self.total_tokens)
+        n_streams = max(1, len(self.stream_cursors))
+        if len(self.stream_advances) != n_streams:
+            self.stream_advances = [0] * n_streams
 
         rows = np.empty((bsz, seq_t + 1), dtype=np.int64)
         primary_shard = 0
         bos_cutoff = bsz if self.packing_mode == "bos_aligned_100pct" else (bsz // 2)
+        tot_tok = max(1, int(self.total_tokens))
         for b in range(bsz):
             snap = b < bos_cutoff
-            row_arr, next_cur, s_idx = self._fetch_one_row(self.stream_cursors[b], seq_t, snap)
+            c_idx = int(self.total_sampled_rows) % n_streams
+            prev_cur = int(self.stream_cursors[c_idx])
+            row_arr, next_cur, s_idx = self._fetch_one_row(prev_cur, seq_t, snap)
             rows[b] = row_arr
-            self.stream_cursors[b] = next_cur
+            next_wrapped = int(next_cur) % tot_tok
+            self.stream_cursors[c_idx] = next_wrapped
+            self.stream_advances[c_idx] += (next_wrapped - prev_cur) % tot_tok
             if b == 0:
                 primary_shard = s_idx
             if int(row_arr[0]) == FINEWEB_BOS_TOKEN_ID:

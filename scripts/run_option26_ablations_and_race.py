@@ -131,7 +131,7 @@ def compute_schedule_lr_mult(
     continue_to_wall_s: float,
     schedule: str,
 ) -> float:
-    """Compute LR multiplier for `flat`, `linear_50pct`, or `cosine_50pct` (wall-clock synchronized for `4,000s`)."""
+    """Compute LR multiplier for `flat`, `linear_50pct`, `linear_65pct`, or `cosine_50pct`."""
     if schedule == "flat":
         return compute_warmup_stable_lr_mult(step_idx, total_steps, warmup_steps)
 
@@ -145,10 +145,11 @@ def compute_schedule_lr_mult(
             return 0.05 + 0.95 * (float(step_idx) / float(max(1, warmup_steps)))
         frac = min(1.0, float(step_idx) / float(max(1, total_steps)))
 
-    if frac <= ABL_COOLDOWN_START_FRAC:
+    cd_start = 0.35 if schedule == "linear_65pct" else ABL_COOLDOWN_START_FRAC
+    if frac <= cd_start:
         return 1.0
-    u = min(1.0, max(0.0, (frac - ABL_COOLDOWN_START_FRAC) / (1.0 - ABL_COOLDOWN_START_FRAC)))
-    if schedule == "linear_50pct":
+    u = min(1.0, max(0.0, (frac - cd_start) / (1.0 - cd_start)))
+    if schedule in ("linear_50pct", "linear_65pct"):
         return max(0.0, 1.0 - u)
     if schedule == "cosine_50pct":
         return 0.5 * (1.0 + math.cos(math.pi * u))
@@ -677,6 +678,7 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
             "milestones": milestone_bundles,
             "final_diagnostics": last_diag,
             "telemetry_history": telemetry_history,
+            "corpus_coverage": streamer.corpus_coverage_stats(),
             "zero_data_peek_verified": True,
         }
         logger.finalize(extra_summary=summary)
@@ -707,7 +709,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--emeans-refresh-tokens", type=int, default=0)
     p.add_argument("--target-tokens", type=int, default=O26_S3_TARGET_TOKENS)
     p.add_argument("--continue-to-wall-s", type=float, default=0.0)
-    p.add_argument("--schedule", choices=["flat", "linear_50pct", "cosine_50pct"], default="flat")
+    p.add_argument("--schedule", choices=["flat", "linear_50pct", "linear_65pct", "cosine_50pct"], default="flat")
     p.add_argument("--slice-tokens", type=int, default=ABL_SLICE_TOKENS)
     p.add_argument("--run-key", type=str, default="")
     p.add_argument("--json-out", type=str, default="")
