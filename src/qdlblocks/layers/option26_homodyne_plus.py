@@ -175,9 +175,14 @@ class _FastS2FlatCEFn(torch.autograd.Function):
                     grad_pw.add_(gpw_s)
 
             if grad_z is not None:
-                grad_z[s0:s1] = torch.mm(d_sc_s, w_use)
+                if z_flat.dtype == torch.float16:
+                    grad_z[s0:s1] = torch.mm(d_sc_s.float(), w_use.float()).to(dtype=z_flat.dtype)
+                else:
+                    grad_z[s0:s1] = torch.mm(d_sc_s, w_use)
             if grad_w is not None:
-                if gw_dt == w_use.dtype:
+                if z_flat.dtype == torch.float16:
+                    grad_w.add_(torch.mm(d_sc_s.float().t(), z_s.float()))
+                elif gw_dt == w_use.dtype:
                     grad_w.addmm_(d_sc_s.t(), z_s)
                 else:
                     grad_w.add_(torch.mm(d_sc_s.t(), z_s).float())

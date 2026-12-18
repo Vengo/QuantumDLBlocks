@@ -122,6 +122,8 @@ class Stage3Opt26Config:
     mode: NonlinearityMode = "pure_quantum"
     hybrid_attn_mode: HybridAttnMode = "relu_sq"
     attn_ramp_power: int = 2
+    d_model: int = O26_S3_D_MODEL
+    num_heads: int = O26_S3_NUM_HEADS
     rank: int = O26_S3_DEFAULT_RANK
     use_conv: bool = True
     use_grad_checkpoint: bool = False
@@ -217,8 +219,8 @@ def build_opt26_model_cfg(cfg: Stage3Opt26Config) -> Option26HighwayConfig:
         valid_vocab_size=OPTION26_DEFAULT_VALID_VOCAB_SIZE,
         bos_token_id=OPTION26_DEFAULT_BOS_TOKEN_ID,
         num_layers=O26_S3_NUM_LAYERS,
-        d_model=O26_S3_D_MODEL,
-        num_heads=O26_S3_NUM_HEADS,
+        d_model=int(cfg.d_model),
+        num_heads=int(cfg.num_heads),
         rank=int(cfg.rank),
         max_seq_len=int(cfg.seq_len),
         mode=cfg.mode,

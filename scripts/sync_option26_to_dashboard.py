@@ -69,24 +69,26 @@ OPT26_COMPLETED_CATALOG: tuple[tuple[str, str, int, float, float, float, str], .
     ("exp3b_op26_16l_r2_looped_421_lin50_60m", "Opt2.6 3090 16L Looped 4-2-1 60M", 16, 178.54, 231.80, 60.01, "#10b981"),
     ("exp4_op26_16l_r2_depth_ramp_v2_1b", "Opt2.6 3090 16L DepthRamp v2 1B", 16, 178.54, 231.80, 1000.01, "#eab308"),
     ("exp4_op26_16l_r2_middle_stack_3_2_1_1b", "Opt2.6 3090 16L MiddleStack 3-2-1 1B", 16, 178.54, 231.80, 1000.01, "#22c55e"),
+    ("exp5_op26_16l_r2_depth_ramp_v2_lin65_1b_clean", "Opt2.6 3090 16L DepthRamp v2 Clean 1B Lin65%", 16, 178.54, 231.80, 1000.01, "#a855f7"),
+    ("exp5_op26_16l_r2_depth_ramp_v2_lin50_1b_clean", "Opt2.6 3090 16L DepthRamp v2 Clean 1B Lin50%", 16, 178.54, 231.80, 1000.01, "#00f5d4"),
+    ("exp6_op26_8l768_r2_bramp16_32_64_lin50_200m", "Opt2.6 3090 8Lx768 DepthRamp BRamp 16->32->64K 200M", 8, 200.79, 279.82, 200.05, "#38bdf8"),
+    ("exp6_op26_16l512_r2_depthramp_v2_tst35_lin50_250m", "Opt2.6 3090 16Lx512 DepthRamp v2 + TST35% 250M", 16, 178.54, 231.80, 250.00, "#fb7185"),
 )
 
 OPT26_INFLIGHT_CATALOG: tuple[tuple[str, str, str, float, str], ...] = (
     ("exp4_op26_16l_r2_depth_ramp_4_8_16_1b", "Opt2.6 3090 16L DepthRamp v1 (paused 500M)", "STOPPED", 1000.0, "#ef4444"),
-    ("exp5_op26_16l_r2_depth_ramp_v2_lin50_1b_clean", "Opt2.6 3090 16L DepthRamp v2 Clean 1B Lin50% (LIVE)", "RUNNING", 1000.0, "#00f5d4"),
-    ("exp5_op26_16l_r2_depth_ramp_v2_lin65_1b_clean", "Opt2.6 3090 16L DepthRamp v2 Clean 1B Lin65% (LIVE)", "RUNNING", 1000.0, "#a855f7"),
 )
 
 _TOK_LINE_RE = re.compile(
-    r"\[(?P<key>exp[45]_[^\]]+)\]\[tok(?P<tag>\d+)M\]\s+step=(?P<step>\d+)\s+tok=(?P<tok>[\d.]+)M\s+"
+    r"\[(?P<key>exp[456]_[^\]]+)\]\[tok(?P<tag>\d+)M\]\s+step=(?P<step>\d+)\s+tok=(?P<tok>[\d.]+)M\s+"
     r"Rep64K\(raw/ema\)=(?P<raw>[\d.]+)/(?P<ema>[\d.]+)\s+Off10M\(raw/ema\)=(?P<off_raw>[^/\s]+)/(?P<off_ema>[^\s]+)"
 )
 _STEP_LINE_RE = re.compile(
-    r"\[(?P<key>exp[45]_[^\]]+)\]\s+step=(?P<step>\d+)\s+tok=(?P<tok>[\d.]+)M\s+lr=(?P<lr>[\d.]+)\s+"
+    r"\[(?P<key>exp[456]_[^\]]+)\]\s+step=(?P<step>\d+)\s+tok=(?P<tok>[\d.]+)M\s+lr=(?P<lr>[\d.]+)\s+"
     r"train_ce=(?P<ce>[\d.]+)\s+tok/s=(?P<tps>[\d,.]+)\s+wall=(?P<wall>[\d.]+)s"
 )
 _STEP0_LINE_RE = re.compile(
-    r"\[(?P<key>exp[45]_[^\]]+)\]\s+Step 0 Rep64K=(?P<rep>[\d.]+)\s+Off10M=(?P<off>[\d.]+)"
+    r"\[(?P<key>exp[456]_[^\]]+)\]\s+Step 0 Rep64K=(?P<rep>[\d.]+)\s+Off10M=(?P<off>[\d.]+)"
 )
 
 

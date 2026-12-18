@@ -401,11 +401,10 @@ class Option26HighwayGPT(nn.Module):
     def _compute_doc_ids(self, idx: Tensor) -> Tensor:
         return (idx == int(self.cfg.bos_token_id)).to(torch.int32).cumsum(dim=-1)
 
-    def forward_backbone(self, idx: Tensor) -> Tensor:
-        """Run Layer-0 embedding and 3:1 asymmetric highway stack returning `(B, T, r, 2*D)` `bf16`."""
-        doc_ids = self._compute_doc_ids(idx)
-        x = self.embed(idx)
-        ng_feat = self.tngram.compute_ngram_features(idx, doc_ids) if self.tngram is not None else None
+    def forward_backbone_from_beam(
+        self, x: Tensor, doc_ids: Tensor, ng_feat: Tensor | None = None
+    ) -> Tensor:
+        """Run the active 3:1 asymmetric highway stack from a normalized `(B, T, r, 2*D)` `bf16` beam."""
         every = max(1, int(self.cfg.grad_checkpoint_every))
         use_ckpt = bool(self.cfg.use_grad_checkpoint and self.training and torch.is_grad_enabled())
         can_compile = bool(self._compiled_blocks) and (torch._C._len_torch_dispatch_stack() == 0)
@@ -423,10 +422,39 @@ class Option26HighwayGPT(nn.Module):
                 x = fn(x, doc_ids)
         return x
 
+    def forward_backbone(self, idx: Tensor) -> Tensor:
+        """Run Layer-0 embedding and 3:1 asymmetric highway stack returning `(B, T, r, 2*D)` `bf16`."""
+        doc_ids = self._compute_doc_ids(idx)
+        x = self.embed(idx)
+        ng_feat = self.tngram.compute_ngram_features(idx, doc_ids) if self.tngram is not None else None
+        return self.forward_backbone_from_beam(x, doc_ids, ng_feat=ng_feat)
+
     def forward_loss(self, idx: Tensor, targets: Tensor) -> tuple[Tensor, dict[str, Tensor]]:
         """Run asymmetric highway + configured chunked readout returning `(loss, aux)`."""
         x_out = self.forward_backbone(idx)
         return self.readout.forward_loss(x_out, targets, self.embed)
+
+    def forward_tst_s2_loss(self, idx_2t: Tensor, targets_2t: Tensor) -> tuple[Tensor, dict[str, Tensor]]:
+        """Run `s = 2` classical-average Token Superposition (`2x` real tokens/trunk step) with full `embed` + compiled blocks."""
+        seq_s = int(idx_2t.size(1)) // 2
+        x_even = idx_2t[:, 0 : 2 * seq_s : 2]
+        x_odd = idx_2t[:, 1 : 2 * seq_s : 2]
+        y_even = targets_2t[:, 1 : 2 * seq_s : 2]
+        pad_ign = torch.full((idx_2t.size(0), 1), -100, device=targets_2t.device, dtype=targets_2t.dtype)
+        y_odd = torch.cat((targets_2t[:, 2 : 2 * seq_s : 2], pad_ign), dim=1)
+
+        x0_f = self.embed.forward_fp32(x_even)
+        x1_f = self.embed.forward_fp32(x_odd)
+        x_sum = 0.5 * (x0_f + x1_f)
+        frob = torch.sqrt(x_sum.square().sum(dim=(-2, -1), keepdim=True) + OPTION26_EPS_NORM)
+        x = (x_sum / frob).to(dtype=torch.bfloat16)
+
+        bos = int(self.cfg.bos_token_id)
+        doc_ids = ((x_even == bos) | (x_odd == bos)).to(torch.int32).cumsum(dim=-1)
+        x_out = self.forward_backbone_from_beam(x, doc_ids, ng_feat=None)
+        l0, aux0 = self.readout.forward_loss(x_out, y_even, self.embed)
+        l1, _ = self.readout.forward_loss(x_out, y_odd, self.embed)
+        return 0.5 * (l0 + l1), aux0
 
     def forward(self, idx: Tensor, targets: Tensor | None = None) -> tuple[Tensor, dict[str, Tensor]]:
         """Return `(loss, aux)` when `targets` is provided, else `(x_beam, aux)`."""

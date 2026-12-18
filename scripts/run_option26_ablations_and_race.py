@@ -96,6 +96,9 @@ ABL_CALIB_SHARD0_TOKENS: int = 1_048_576
 ABL_WARMUP_WALL_FRAC: float = 0.02
 ABL_COOLDOWN_START_FRAC: float = 0.50
 ABL_STAGE1_STEPS: int = 50
+ABL_BATCH_RAMP_MODES: tuple[str, ...] = ("none", "16k_32k_64k")
+ABL_BRAMP_TO_32K_FRAC: float = 0.20
+ABL_BRAMP_TO_64K_FRAC: float = 0.45
 
 
 @dataclass(frozen=True)
@@ -105,8 +108,12 @@ class AblationRunConfig:
     variant: str
     rank: int = 2
     num_layers: int = 6
+    d_model: int = 512
+    num_heads: int = 8
     micro_batch_size: int = 8
     grad_accum: int = 1
+    batch_ramp: str = "none"
+    tst_phase1_frac: float = 0.0
     use_grad_checkpoint: bool = False
     quadrature_init: bool = False
     emeans_refresh_tokens: int = 0
@@ -121,6 +128,27 @@ class AblationRunConfig:
     untie_mode: str = "none"
     num_shards: int = 9
     resume: bool = False
+    use_conv: bool = True
+
+
+def resolve_dynamic_batch_schedule(
+    batch_ramp: str,
+    prog_frac: float,
+    micro_batch_size: int,
+    base_grad_accum: int,
+    seq_len: int,
+) -> tuple[int, float]:
+    """Return `(cur_grad_accum, batch_lr_mult)` for static or `16k_32k_64k` dynamic batch ramp."""
+    if batch_ramp == "none":
+        return int(base_grad_accum), 1.0
+    if batch_ramp != "16k_32k_64k":
+        raise ValueError(f"Unsupported batch_ramp={batch_ramp!r}")
+    mb_tok = max(1, int(micro_batch_size) * int(seq_len))
+    if prog_frac < ABL_BRAMP_TO_32K_FRAC:
+        return max(1, 16_384 // mb_tok), 1.0
+    if prog_frac < ABL_BRAMP_TO_64K_FRAC:
+        return max(1, 32_768 // mb_tok), math.sqrt(2.0)
+    return max(1, 65_536 // mb_tok), 2.0
 
 
 def compute_schedule_lr_mult(
@@ -130,9 +158,12 @@ def compute_schedule_lr_mult(
     train_wall_s: float,
     continue_to_wall_s: float,
     schedule: str,
+    token_prog_frac: float | None = None,
 ) -> float:
     """Compute LR multiplier for `flat`, `linear_50pct`, `linear_65pct`, or `cosine_50pct`."""
     if schedule == "flat":
+        if token_prog_frac is not None:
+            return 0.05 + 0.95 * min(1.0, token_prog_frac / ABL_WARMUP_WALL_FRAC) if token_prog_frac < ABL_WARMUP_WALL_FRAC else 1.0
         return compute_warmup_stable_lr_mult(step_idx, total_steps, warmup_steps)
 
     if continue_to_wall_s > 0.0:
@@ -140,6 +171,10 @@ def compute_schedule_lr_mult(
         if train_wall_s < w_warm:
             return 0.05 + 0.95 * (train_wall_s / w_warm)
         frac = min(1.0, max(0.0, train_wall_s / continue_to_wall_s))
+    elif token_prog_frac is not None:
+        if token_prog_frac < ABL_WARMUP_WALL_FRAC:
+            return 0.05 + 0.95 * (token_prog_frac / ABL_WARMUP_WALL_FRAC)
+        frac = min(1.0, max(0.0, token_prog_frac))
     else:
         if step_idx <= warmup_steps:
             return 0.05 + 0.95 * (float(step_idx) / float(max(1, warmup_steps)))
@@ -173,9 +208,8 @@ def _train_step_with_grad_telemetry(
     opt: Any,
     ema: Wave110CudaAsyncManifoldEma,
     batch_xy: tuple[torch.Tensor, torch.Tensor],
-    lr_mult: float,
     cfg: Stage3Opt26Config,
-    measure_grad_balance: bool,
+    step_opts: dict[str, Any],
     untie_ctrl: ProgressiveUntyingController | None = None,
 ) -> dict[str, Any]:
     dev = torch.device(cfg.device)
@@ -185,21 +219,28 @@ def _train_step_with_grad_telemetry(
     model.invalidate_eval_cache()
     opt.zero_grad(set_to_none=True)
     loss_acc = torch.zeros((), device=dev, dtype=torch.float32)
-    mb, ga_n = int(cfg.micro_batch_size), int(cfg.grad_accum)
+    mb = int(cfg.micro_batch_size)
+    ga_n = int(step_opts.get("grad_accum", cfg.grad_accum))
+    use_tst = bool(step_opts.get("use_tst_s2", False))
+    lr_mult = float(step_opts["lr_mult"])
     w_ga = 1.0 / float(ga_n)
     for ga in range(ga_n):
         s0, s1 = ga * mb, (ga + 1) * mb
         with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
-            mb_loss, _ = model.forward_loss(xb_dev[s0:s1], yb_dev[s0:s1])
+            if use_tst:
+                mb_loss, _ = model.forward_tst_s2_loss(xb_dev[s0:s1], yb_dev[s0:s1])
+            else:
+                mb_loss, _ = model.forward_loss(xb_dev[s0:s1], yb_dev[s0:s1])
         (mb_loss * w_ga).backward()
         loss_acc = loss_acc + mb_loss.detach().float() * w_ga
     if untie_ctrl is not None:
         untie_ctrl.synchronize_tied_grads()
-    grad_bal = compute_grad_norm_balance(model) if measure_grad_balance else None
-    step_res = opt.step(lr_mult=float(lr_mult))
+    grad_bal = compute_grad_norm_balance(model) if bool(step_opts.get("measure_grad_balance", False)) else None
+    step_res = opt.step(lr_mult=lr_mult)
     if untie_ctrl is not None:
         untie_ctrl.sync_weights_from_canonical()
-    ema.maybe_update(model, cfg.eff_batch_tokens())
+    step_real_tokens = int(xb_dev.numel())
+    ema.maybe_update(model, step_real_tokens)
     return {
         "train_ce": float(loss_acc.item()),
         "skipped": bool(step_res.get("skipped", False)),
@@ -220,8 +261,10 @@ def run_stage1_check(rcfg: AblationRunConfig) -> dict[str, Any]:
         readout_type="chunked_flat_born",
         mode="pure_quantum",
         attn_ramp_power=3,
+        d_model=int(rcfg.d_model),
+        num_heads=int(rcfg.num_heads),
         rank=int(rcfg.rank),
-        use_conv=True,
+        use_conv=bool(rcfg.use_conv),
         use_grad_checkpoint=bool(rcfg.use_grad_checkpoint),
         micro_batch_size=int(rcfg.micro_batch_size),
         grad_accum=int(rcfg.grad_accum),
@@ -231,7 +274,13 @@ def run_stage1_check(rcfg: AblationRunConfig) -> dict[str, Any]:
     m_cfg = replace(build_opt26_model_cfg(s3_cfg), num_layers=int(rcfg.num_layers))
     model = Option26HighwayGPT(m_cfg)
     model.readout = build_readout_variant(
-        rcfg.variant, model.strategy, slice_tokens=int(rcfg.slice_tokens), rank=int(rcfg.rank), quadrature_init=bool(rcfg.quadrature_init)
+        rcfg.variant,
+        model.strategy,
+        slice_tokens=int(rcfg.slice_tokens),
+        rank=int(rcfg.rank),
+        quadrature_init=bool(rcfg.quadrature_init),
+        d_model=int(rcfg.d_model),
+        num_heads=int(rcfg.num_heads),
     )
     model = model.to(dev)
     untie_ctrl = ProgressiveUntyingController(model, mode=rcfg.untie_mode) if rcfg.untie_mode != "none" else None
@@ -243,11 +292,21 @@ def run_stage1_check(rcfg: AblationRunConfig) -> dict[str, Any]:
     mb, ga_n = int(rcfg.micro_batch_size), int(rcfg.grad_accum)
     xb = torch.randint(0, 50257, (mb, 2048), device=dev, dtype=torch.long)
     yb = torch.randint(0, 50257, (mb, 2048), device=dev, dtype=torch.long)
-    n_phases = 4 if rcfg.untie_mode == "depth_ramp_4_8_16" else (3 if rcfg.untie_mode in ("binary_4_2_1", "middle_stack_3_2_1", "depth_ramp_v2") else 1)
+    xb_tst = torch.randint(0, 50257, (mb, 4096), device=dev, dtype=torch.long) if float(rcfg.tst_phase1_frac) > 0.0 else None
+    yb_tst = torch.randint(0, 50257, (mb, 4096), device=dev, dtype=torch.long) if float(rcfg.tst_phase1_frac) > 0.0 else None
+    if rcfg.untie_mode == "depth_ramp_4_8_16":
+        n_phases = 4
+    elif rcfg.untie_mode == "depth_ramp_v2" and int(rcfg.num_layers) <= 8:
+        n_phases = 2
+    elif rcfg.untie_mode in ("binary_4_2_1", "middle_stack_3_2_1", "depth_ramp_v2"):
+        n_phases = 3
+    else:
+        n_phases = 1
     steps_per_phase = 12
     nan_grads = 0
     untie_shock: dict[str, Any] = {}
     phase_tok_s: dict[str, float] = {}
+    phase_tst_tok_s: dict[str, float] = {}
     step_global = 0
     for ph in range(n_phases):
         ph_s, ph_tok = 0.0, 0
@@ -275,7 +334,26 @@ def run_stage1_check(rcfg: AblationRunConfig) -> dict[str, Any]:
                 ph_s += dt
                 ph_tok += mb * ga_n * 2048
         act_l = len(model.blocks) if model.active_num_layers is None else int(model.active_num_layers)
-        phase_tok_s[f"phase{ph}_{act_l}L"] = round(float(ph_tok) / max(1.0e-6, ph_s), 1)
+        phase_tok_s[f"phase{ph}_{act_l}L_ar"] = round(float(ph_tok) / max(1.0e-6, ph_s), 1)
+        if xb_tst is not None and yb_tst is not None:
+            tst_s, tst_tok = 0.0, 0
+            for local_s in range(1, 7):
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                t0 = time.perf_counter()
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+                    loss_t, _ = model.forward_tst_s2_loss(xb_tst, yb_tst)
+                loss_t.backward()
+                if any((p.grad is not None) and (not torch.isfinite(p.grad).all().item()) for p in model.parameters()):
+                    nan_grads += 1
+                opt.step(lr_mult=1.0)
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                if local_s > 2:
+                    tst_s += time.perf_counter() - t0
+                    tst_tok += mb * 4096
+            phase_tst_tok_s[f"phase{ph}_{act_l}L_tst_s2_real"] = round(float(tst_tok) / max(1.0e-6, tst_s), 1)
         if untie_ctrl is not None and ph + 1 < n_phases:
             model.eval()
             with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
@@ -293,8 +371,12 @@ def run_stage1_check(rcfg: AblationRunConfig) -> dict[str, Any]:
         "stage1_check": True,
         "variant": rcfg.variant,
         "num_layers": int(rcfg.num_layers),
+        "d_model": int(rcfg.d_model),
+        "num_heads": int(rcfg.num_heads),
         "rank": int(rcfg.rank),
         "untie_mode": rcfg.untie_mode,
+        "batch_ramp": rcfg.batch_ramp,
+        "tst_phase1_frac": float(rcfg.tst_phase1_frac),
         "micro_batch_size": mb,
         "grad_accum": ga_n,
         "grad_ckpt": bool(rcfg.use_grad_checkpoint),
@@ -302,6 +384,7 @@ def run_stage1_check(rcfg: AblationRunConfig) -> dict[str, Any]:
         "gpu_name": torch.cuda.get_device_name(dev) if dev.type == "cuda" else "CPU",
         "gpu_power_limit_w": query_gpu_power_limit_w(dev),
         "phase_tok_per_s": phase_tok_s,
+        "phase_tst_tok_per_s": phase_tst_tok_s,
         "peak_vram_gib": round(peak_gib, 3),
         "iso_err": round(iso_err, 8),
         "nan_grad_steps": int(nan_grads),
@@ -334,16 +417,20 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
     else:
         base_ms = [m for m in (5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0) if m < target_m - 0.1]
         milestones = tuple(base_ms + [target_m])
-    log_every_steps = 200 if int(rcfg.target_tokens) >= 200_000_000 else 50
+    log_every_steps = 100 if rcfg.batch_ramp != "none" else (200 if int(rcfg.target_tokens) >= 200_000_000 else 50)
+    eval_bsz = min(8, max(4, int(rcfg.micro_batch_size))) if int(rcfg.d_model) > 512 else 8
     cfg = Stage3Opt26Config(
         readout_type="chunked_flat_born",
         mode="pure_quantum",
         attn_ramp_power=3,
+        d_model=int(rcfg.d_model),
+        num_heads=int(rcfg.num_heads),
         rank=int(rcfg.rank),
-        use_conv=True,
+        use_conv=bool(rcfg.use_conv),
         use_grad_checkpoint=bool(rcfg.use_grad_checkpoint),
         micro_batch_size=int(rcfg.micro_batch_size),
         grad_accum=int(rcfg.grad_accum),
+        eval_batch_size=eval_bsz,
         readout_slice_tokens=int(rcfg.slice_tokens),
         target_tokens=int(rcfg.target_tokens),
         eval_milestones_m=milestones,
@@ -367,7 +454,13 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
     m_cfg = replace(build_opt26_model_cfg(cfg), num_layers=int(rcfg.num_layers))
     model = Option26HighwayGPT(m_cfg)
     model.readout = build_readout_variant(
-        rcfg.variant, model.strategy, slice_tokens=int(rcfg.slice_tokens), rank=int(rcfg.rank), quadrature_init=bool(rcfg.quadrature_init)
+        rcfg.variant,
+        model.strategy,
+        slice_tokens=int(rcfg.slice_tokens),
+        rank=int(rcfg.rank),
+        quadrature_init=bool(rcfg.quadrature_init),
+        d_model=int(rcfg.d_model),
+        num_heads=int(rcfg.num_heads),
     )
     model = model.to(dev)
     untie_ctrl = ProgressiveUntyingController(model, mode=rcfg.untie_mode) if rcfg.untie_mode != "none" else None
@@ -390,8 +483,11 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
         wave_id=ABL_WAVE_ID,
         plan_id=ABL_PLAN_ID,
         task_domain="fineweb_speedrun",
-        hypothesis_intent=f"Option 2.6 {m_cfg.num_layers}Lx512 r={rcfg.rank} {rcfg.variant} ({rcfg.schedule}, q90={rcfg.quadrature_init}, em={rcfg.emeans_refresh_tokens}) at {power_w}W.",
-        architecture_summary=f"Option2.6 {m_cfg.num_layers}Lx512 r={rcfg.rank} pure_quantum p=3 + {rcfg.variant}",
+        hypothesis_intent=(
+            f"Option 2.6 {m_cfg.num_layers}Lx{m_cfg.d_model} r={rcfg.rank} {rcfg.variant} "
+            f"({rcfg.schedule}, bramp={rcfg.batch_ramp}, tst={rcfg.tst_phase1_frac}, q90={rcfg.quadrature_init}) at {power_w}W."
+        ),
+        architecture_summary=f"Option2.6 {m_cfg.num_layers}Lx{m_cfg.d_model} r={rcfg.rank} pure_quantum p=3 + {rcfg.variant}",
         hardware_budget=f"{hw_name} ({power_w}W local RTX 3090)",
         batch_size=cfg.eff_batch_seqs(),
         seq_len=cfg.seq_len,
@@ -413,25 +509,27 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
         streamer = BOSAlignedMultiShardStreamer(
             shard_paths=train_shards,
             packing_mode="bos_aligned_100pct",
-            max_streams=max(64, cfg.eff_batch_seqs()),
+            max_streams=max(64, 65_536 // cfg.seq_len, cfg.eff_batch_seqs()),
         )
         total_steps, warmup_steps = cfg.total_steps(), cfg.warmup_steps()
-        eff_batch_seqs, eff_batch_tokens = cfg.eff_batch_seqs(), cfg.eff_batch_tokens()
         telem_set = set(cfg.telemetry_steps)
         milestones_tok = [int(round(m * 1.0e6)) for m in cfg.eval_milestones_m]
         ms_idx = 0
-        tokens_seen, step_idx, train_wall_s = 0, 0, 0.0
+        tokens_seen, trunk_tokens_seen, step_idx, train_wall_s = 0, 0, 0, 0.0
         steady_tokens, steady_wall_s, skipped_steps = 0, 0.0, 0
         milestone_bundles: list[dict[str, Any]] = []
         last_bundle: dict[str, Any] | None = None
         emeans_done = False
         emeans_info: dict[str, Any] | None = None
         grad_balance_history: list[dict[str, Any]] = []
+        last_logged_ga = -1
+        tst_ended_logged = False
 
         if bool(rcfg.resume) and resume_path.exists():
             prog_st = load_option26_resume_state(resume_path, model, opt, ema, untie_ctrl, streamer)
             step_idx = int(prog_st["step_idx"])
             tokens_seen = int(prog_st["tokens_seen"])
+            trunk_tokens_seen = int(prog_st.get("trunk_tokens_seen", tokens_seen))
             train_wall_s = float(prog_st["train_wall_s"])
             steady_tokens = int(prog_st["steady_tokens"])
             steady_wall_s = float(prog_st["steady_wall_s"])
@@ -461,31 +559,78 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
                 return train_wall_s < float(rcfg.continue_to_wall_s)
             return tokens_seen < int(cfg.target_tokens)
 
+        use_tok_prog = (rcfg.batch_ramp != "none") or (float(rcfg.tst_phase1_frac) > 0.0)
         while _should_continue():
             step_idx += 1
-            lr_mult = compute_schedule_lr_mult(
-                step_idx, total_steps, warmup_steps, train_wall_s, float(rcfg.continue_to_wall_s), rcfg.schedule
+            prog_before = (
+                train_wall_s / float(rcfg.continue_to_wall_s)
+                if is_race
+                else float(tokens_seen) / float(max(1, int(cfg.target_tokens)))
             )
+            cur_ga, batch_lr_mult = resolve_dynamic_batch_schedule(
+                rcfg.batch_ramp, prog_before, int(cfg.micro_batch_size), int(cfg.grad_accum), int(cfg.seq_len)
+            )
+            use_tst_s2 = (float(rcfg.tst_phase1_frac) > 0.0) and (prog_before < float(rcfg.tst_phase1_frac))
+            if cur_ga != last_logged_ga and rcfg.batch_ramp != "none":
+                print(
+                    f"[{resolved_key}][BATCH RAMP @ {tokens_seen/1e6:.2f}M] ga={cur_ga} "
+                    f"eff_tok={int(cfg.micro_batch_size)*cur_ga*int(cfg.seq_len):,} batch_lr_mult={batch_lr_mult:.4f}",
+                    flush=True,
+                )
+                last_logged_ga = cur_ga
+            if (float(rcfg.tst_phase1_frac) > 0.0) and (not use_tst_s2) and (not tst_ended_logged):
+                print(
+                    f"[{resolved_key}][TST s=2 -> AR s=1 @ {tokens_seen/1e6:.2f}M real / {trunk_tokens_seen/1e6:.2f}M trunk] "
+                    f"step={step_idx} wall={train_wall_s:.1f}s",
+                    flush=True,
+                )
+                tst_ended_logged = True
+            sched_mult = compute_schedule_lr_mult(
+                step_idx,
+                total_steps,
+                warmup_steps,
+                train_wall_s,
+                float(rcfg.continue_to_wall_s),
+                rcfg.schedule,
+                token_prog_frac=(prog_before if (use_tok_prog and not is_race) else None),
+            )
+            lr_mult = sched_mult * batch_lr_mult
+            cur_eff_seqs = int(cfg.micro_batch_size) * cur_ga
+            sample_seq_len = (2 * int(cfg.seq_len)) if use_tst_s2 else int(cfg.seq_len)
+            step_trunk_tokens = cur_eff_seqs * int(cfg.seq_len)
+            step_real_tokens = cur_eff_seqs * sample_seq_len
             xb_cpu, yb_cpu, _ = streamer.sample_sequential_batch(
                 step_idx=step_idx - 1,
-                batch_size=eff_batch_seqs,
-                seq_len=cfg.seq_len,
+                batch_size=cur_eff_seqs,
+                seq_len=sample_seq_len,
                 device=torch.device("cpu"),
             )
             want_grad_bal = (step_idx == 1) or (step_idx % cfg.log_every == 0)
             t0 = time.perf_counter()
             step_res = _train_step_with_grad_telemetry(
-                model, opt, ema, (xb_cpu, yb_cpu), lr_mult, cfg, want_grad_bal, untie_ctrl
+                model,
+                opt,
+                ema,
+                (xb_cpu, yb_cpu),
+                cfg,
+                {
+                    "lr_mult": lr_mult,
+                    "measure_grad_balance": want_grad_bal,
+                    "grad_accum": cur_ga,
+                    "use_tst_s2": use_tst_s2,
+                },
+                untie_ctrl,
             )
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             dt_step = max(1.0e-6, time.perf_counter() - t0)
             train_wall_s += dt_step
-            tokens_seen += eff_batch_tokens
+            tokens_seen += step_real_tokens
+            trunk_tokens_seen += step_trunk_tokens
             if step_res["skipped"]:
                 skipped_steps += 1
             if step_idx > S3_STEADY_WARMUP_SKIP_STEPS:
-                steady_tokens += eff_batch_tokens
+                steady_tokens += step_real_tokens
                 steady_wall_s += dt_step
 
             if untie_ctrl is not None:
@@ -550,7 +695,7 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
                 m_val = cfg.eval_milestones_m[ms_idx]
                 m_int = int(round(m_val))
                 m_tag = f"tok{m_int}M"
-                off_set = (150, 300, 500, 750, 1000) if target_m >= 200.0 else (50, 100)
+                off_set = (150, 250, 300, 400, 500, 750, 1000) if target_m >= 200.0 else (50, 100)
                 run_off = (m_int in off_set) or ((not is_race) and tokens_seen >= int(cfg.target_tokens))
                 mb = _run_milestone_bundle(
                     model,
@@ -574,7 +719,7 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
                 last_diag = mb["diagnostics"]
                 telemetry_history.append(last_diag)
                 ms_idx += 1
-                if target_m >= 200.0 and (m_int >= 50):
+                if target_m >= 200.0 and (m_int >= 25):
                     save_option26_resume_state(
                         resume_path,
                         model,
@@ -585,6 +730,7 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
                         {
                             "step_idx": step_idx,
                             "tokens_seen": tokens_seen,
+                            "trunk_tokens_seen": trunk_tokens_seen,
                             "train_wall_s": train_wall_s,
                             "steady_tokens": steady_tokens,
                             "steady_wall_s": steady_wall_s,
@@ -645,7 +791,11 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
             "run_key": resolved_key,
             "variant": rcfg.variant,
             "num_layers": int(rcfg.num_layers),
+            "d_model": int(rcfg.d_model),
+            "num_heads": int(rcfg.num_heads),
             "rank": int(rcfg.rank),
+            "batch_ramp": rcfg.batch_ramp,
+            "tst_phase1_frac": float(rcfg.tst_phase1_frac),
             "untie_mode": rcfg.untie_mode,
             "untie_events": untie_ctrl.events if untie_ctrl is not None else [],
             "untie_final_specialization": untie_ctrl.compute_layer_specialization_metrics() if untie_ctrl is not None else None,
@@ -656,6 +806,7 @@ def run_ablation_or_race(rcfg: AblationRunConfig) -> dict[str, Any]:
             "gpu_power_limit_w": power_w,
             "num_steps": int(step_idx),
             "tokens_seen": int(tokens_seen),
+            "trunk_tokens_seen": int(trunk_tokens_seen),
             "train_wall_s": round(train_wall_s, 2),
             "steady_tok_per_s": round(steady_tok_s, 2),
             "peak_vram_gb": round(float(peak_bytes) / S3_GB_DIVISOR, 3),
@@ -702,8 +853,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--variant", type=str, required=True)
     p.add_argument("--rank", type=int, choices=[1, 2, 4], default=2)
     p.add_argument("--num-layers", type=int, default=6)
+    p.add_argument("--d-model", type=int, default=512)
+    p.add_argument("--num-heads", type=int, default=8)
     p.add_argument("--micro-batch-size", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--batch-ramp", choices=list(ABL_BATCH_RAMP_MODES), default="none")
+    p.add_argument("--tst-phase1-frac", type=float, default=0.0)
     p.add_argument("--grad-ckpt", action="store_true")
     p.add_argument("--quadrature-init", action="store_true")
     p.add_argument("--emeans-refresh-tokens", type=int, default=0)
@@ -718,6 +873,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--untie-mode", choices=list(UNTIE_VALID_MODES), default="none")
     p.add_argument("--num-shards", type=int, default=9)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--no-conv", action="store_true", help="Disable causal 4-tap shift on Q, K, V")
     p.add_argument("--stage1-check", action="store_true")
     return p.parse_args()
 
@@ -728,8 +884,12 @@ def main() -> None:
         variant=args.variant,
         rank=int(args.rank),
         num_layers=int(args.num_layers),
+        d_model=int(args.d_model),
+        num_heads=int(args.num_heads),
         micro_batch_size=int(args.micro_batch_size),
         grad_accum=int(args.grad_accum),
+        batch_ramp=args.batch_ramp,
+        tst_phase1_frac=float(args.tst_phase1_frac),
         use_grad_checkpoint=bool(args.grad_ckpt),
         quadrature_init=bool(args.quadrature_init),
         emeans_refresh_tokens=int(args.emeans_refresh_tokens),
@@ -744,6 +904,7 @@ def main() -> None:
         untie_mode=args.untie_mode,
         num_shards=int(args.num_shards),
         resume=bool(args.resume),
+        use_conv=not bool(args.no_conv),
     )
     if args.stage1_check:
         run_stage1_check(rcfg)

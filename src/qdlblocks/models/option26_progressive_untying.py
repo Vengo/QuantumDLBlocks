@@ -39,6 +39,7 @@ RAMP_TO_16L_FRAC: float = 0.30
 RAMP_UNTIE_FRAC: float = 0.50
 RAMP_V2_TO_8L_FRAC: float = 0.08
 RAMP_V2_TO_16L_FRAC: float = 0.22
+RAMP_V2_8L_SPLIT_FRAC: float = 0.15
 RAMP_V2_KEEP_SCALE_MULT: float = 0.65
 RAMP_V2_CLONE_SCALE_MULT: float = 0.35
 UNTIE_SPECIALIZED_PREFIXES: tuple[str, ...] = ("mixer_highway.", "mlp_highway.")
@@ -236,7 +237,10 @@ class ProgressiveUntyingController:
             self.stage = 2 if l_grps else 1
             self._layer_groups = l_grps
         elif self.mode == "depth_ramp_v2":
-            self.model.active_num_layers = 4 if self.phase == 0 else (8 if self.phase == 1 else 16)
+            if self.num_layers <= 8:
+                self.model.active_num_layers = 4 if self.phase == 0 else self.num_layers
+            else:
+                self.model.active_num_layers = 4 if self.phase == 0 else (8 if self.phase == 1 else self.num_layers)
             self.stage = 1
             self._layer_groups = []
         self._rebuild_param_groups()
@@ -396,6 +400,8 @@ class ProgressiveUntyingController:
                 return 2
             return 1 if p >= RAMP_TO_8L_FRAC else 0
         if self.mode == "depth_ramp_v2":
+            if self.num_layers <= 8:
+                return 1 if p >= RAMP_V2_8L_SPLIT_FRAC else 0
             return 2 if p >= RAMP_V2_TO_16L_FRAC else (1 if p >= RAMP_V2_TO_8L_FRAC else 0)
         return 0
 

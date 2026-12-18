@@ -52,7 +52,11 @@ from qdlblocks.benchmarks.t4_sm75_lab_tasks import (  # noqa: E402
     generate_mqar_batch,
     retract_model_unitaries_fp32,
 )
-from qdlblocks.models.option26_highway_gpt import Option26HighwayGPT  # noqa: E402
+from qdlblocks.models.option26_highway_gpt import (  # noqa: E402
+    Option26HighwayGPT,
+    Option26OptimizerConfig,
+    build_option26_optimizer,
+)
 
 # ==============================================================================
 # Top-of-File Named Constants (Rule 7 of docs/SCRIPT_BEST_PRACTICES.md)
@@ -84,6 +88,7 @@ class T4LabConfig:
     d_model: int
     num_heads: int
     use_fp16: bool
+    use_bf16: bool = False
     seed: int = 1337
     data_dir: Path = REPO_ROOT / ".cache" / "fineweb_100M"
     aux_weight: float = 0.20
@@ -162,6 +167,17 @@ def _step_adamw_scaled(
     return float(loss.detach().item())
 
 
+def _resolve_amp_mode(cfg: T4LabConfig, device: torch.device) -> tuple[bool, torch.dtype, bool]:
+    """Return `(use_amp, amp_dtype, use_grad_scaler)` for `bf16` (sm_80+), `fp16` (T4), or `fp32`."""
+    if device.type != "cuda":
+        return False, torch.float32, False
+    if cfg.use_bf16:
+        return True, torch.bfloat16, False
+    if cfg.use_fp16:
+        return True, torch.float16, True
+    return False, torch.float32, False
+
+
 @torch.no_grad()
 def _eval_fineweb_ar(
     model: Option26HighwayGPT,
@@ -169,15 +185,16 @@ def _eval_fineweb_ar(
     batch_size: int,
     seq_len: int,
     device: torch.device,
-    use_fp16: bool,
+    amp_cfg: tuple[bool, torch.dtype],
     n_batches: int = 8,
 ) -> float:
+    use_amp, amp_dt = amp_cfg
     model.eval()
     model.prepare_eval_cache()
     tot = 0.0
     for _ in range(max(1, n_batches)):
         xb, yb = val_loader.sample_batch(batch_size, seq_len, device)
-        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=(use_fp16 and device.type == "cuda")):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dt, enabled=use_amp):
             loss, _ = model.forward_loss(xb, yb)
         tot += float(loss.item())
     model.invalidate_eval_cache()
@@ -185,32 +202,22 @@ def _eval_fineweb_ar(
     return tot / float(max(1, n_batches))
 
 
-def _train_synthetic_arm(
-    arm_name: str,
+@torch.no_grad()
+def _eval_synthetic_batches(
     model: nn.Module,
     sample_fn: Any,
-    cfg: T4LabConfig,
+    batch_size: int,
+    seq_len: int,
+    n_batches: int,
+    amp_cfg: tuple[bool, torch.dtype],
     device: torch.device,
-) -> dict[str, Any]:
-    opt = torch.optim.AdamW(model.parameters(), lr=T4_DEFAULT_LR, betas=(0.9, 0.95), weight_decay=0.01)
-    scaler = torch.amp.GradScaler("cuda", enabled=False)
-    t0 = time.perf_counter()
-    last_loss, last_acc = 0.0, 0.0
-    for step in range(1, cfg.steps + 1):
-        xb, yb = sample_fn(cfg.batch_size, cfg.seq_len)
-        model.train()
-        loss, aux = model.forward_loss(xb, yb)
-        last_loss = _step_adamw_scaled(model, opt, scaler, loss, _lr_mult_linear_50(step, cfg.steps), T4_DEFAULT_LR)
-        if "top1" in aux:
-            last_acc = float(aux["top1"].item())
-        if step == 1 or step % max(1, cfg.steps // 5) == 0:
-            print(f"[{cfg.task}][{arm_name}] step={step}/{cfg.steps} loss={last_loss:.4f}", flush=True)
-    # Final deterministic eval on 4 fresh batches
+) -> tuple[float, float]:
+    use_amp, amp_dt = amp_cfg
     model.eval()
     eval_loss, eval_hits, eval_cnt = 0.0, 0, 0
-    with torch.no_grad():
-        for _ in range(2 if cfg.smoke else 8):
-            xb, yb = sample_fn(cfg.batch_size, cfg.seq_len)
+    for _ in range(max(1, n_batches)):
+        xb, yb = sample_fn(batch_size, seq_len)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dt, enabled=use_amp):
             if isinstance(model, Option26HighwayGPT):
                 model.prepare_eval_cache()
                 nll_s, h_s, c_s = model.evaluate_chunked_nll_and_top1(xb, yb)
@@ -223,72 +230,128 @@ def _train_synthetic_arm(
                 eval_loss += float(l_v.item()) * valid
                 eval_hits += int(round(float(aux["top1"].item()) * valid))
                 eval_cnt += valid
-    return {
+    if isinstance(model, Option26HighwayGPT):
+        model.invalidate_eval_cache()
+    return round(eval_loss / float(max(1, eval_cnt)), 4), round(100.0 * float(eval_hits) / float(max(1, eval_cnt)), 2)
+
+
+def _train_synthetic_arm(
+    arm_name: str,
+    model: nn.Module,
+    sample_fn: Any,
+    cfg: T4LabConfig,
+    device: torch.device,
+    ood_seq_len: int = 0,
+) -> dict[str, Any]:
+    use_amp, amp_dt, _ = _resolve_amp_mode(cfg, device)
+    is_op26 = isinstance(model, Option26HighwayGPT)
+    opt: Any = (
+        build_option26_optimizer(model, Option26OptimizerConfig())
+        if is_op26
+        else torch.optim.AdamW(model.parameters(), lr=T4_DEFAULT_LR, betas=(0.9, 0.95), weight_decay=0.01)
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+    t0 = time.perf_counter()
+    last_loss = 0.0
+    for step in range(1, cfg.steps + 1):
+        xb, yb = sample_fn(cfg.batch_size, cfg.seq_len)
+        model.train()
+        if is_op26:
+            model.invalidate_eval_cache()
+        lr_m = _lr_mult_linear_50(step, cfg.steps)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dt, enabled=use_amp):
+            loss, _ = model.forward_loss(xb, yb)
+        if is_op26:
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), T4_GRAD_CLIP)
+            opt.step(lr_mult=lr_m)
+            last_loss = float(loss.detach().item())
+        else:
+            last_loss = _step_adamw_scaled(model, opt, scaler, loss, lr_m, T4_DEFAULT_LR)
+        if step == 1 or step % max(1, cfg.steps // 5) == 0:
+            print(f"[{cfg.task}][{arm_name}] step={step}/{cfg.steps} loss={last_loss:.4f}", flush=True)
+    n_ev = 2 if cfg.smoke else 8
+    ev_ce, ev_top1 = _eval_synthetic_batches(model, sample_fn, cfg.batch_size, cfg.seq_len, n_ev, (use_amp, amp_dt), device)
+    out: dict[str, Any] = {
         "arm": arm_name,
-        "eval_ce": round(eval_loss / float(max(1, eval_cnt)), 4),
-        "eval_top1_pct": round(100.0 * float(eval_hits) / float(max(1, eval_cnt)), 2),
+        "seq_len": int(cfg.seq_len),
+        "eval_ce": ev_ce,
+        "eval_top1_pct": ev_top1,
         "wall_s": round(time.perf_counter() - t0, 2),
     }
+    if ood_seq_len > 0:
+        ood_ce, ood_top1 = _eval_synthetic_batches(model, sample_fn, cfg.batch_size, ood_seq_len, n_ev, (use_amp, amp_dt), device)
+        out["ood_seq_len"] = int(ood_seq_len)
+        out["eval_ood_ce"] = ood_ce
+        out["eval_ood_top1_pct"] = ood_top1
+    return out
 
 
 def run_task_mqar(cfg: T4LabConfig, device: torch.device) -> dict[str, Any]:
-    """Task 1: `T=2048` Zoology Noisy-MQAR (`Option 2.6 r=2` conv vs no-conv vs Softmax control)."""
+    """Task 1: Zoology Noisy-MQAR (`Option 2.6 r=2` conv vs no-conv vs Softmax control)."""
     vocab_sz = 128 if cfg.smoke else 512
     n_kv = 4 if cfg.smoke else 16
+    w_dt = torch.bfloat16 if (cfg.use_bf16 and device.type == "cuda") else torch.float32
     s_fn = lambda b, t: generate_mqar_batch(b, t, vocab_size=vocab_sz, num_kv_pairs=n_kv, device=device)
     arms = [
         ("softmax_ctrl", SoftmaxControlLM(vocab_sz, 2, cfg.d_model, cfg.num_heads, cfg.seq_len).to(device)),
-        ("op26_r2_conv4", build_option26_t4_model(T4ModelSpec(vocab_sz, 2, cfg.d_model, cfg.num_heads, 2, cfg.seq_len, True), torch.float32).to(device)),
-        ("op26_r2_noconv", build_option26_t4_model(T4ModelSpec(vocab_sz, 2, cfg.d_model, cfg.num_heads, 2, cfg.seq_len, False), torch.float32).to(device)),
+        ("op26_r2_conv4", build_option26_t4_model(T4ModelSpec(vocab_sz, 2, cfg.d_model, cfg.num_heads, 2, cfg.seq_len, True), w_dt).to(device)),
+        ("op26_r2_noconv", build_option26_t4_model(T4ModelSpec(vocab_sz, 2, cfg.d_model, cfg.num_heads, 2, cfg.seq_len, False), w_dt).to(device)),
     ]
     return {"task": "mqar", "results": [_train_synthetic_arm(n, m, s_fn, cfg, device) for n, m in arms]}
 
 
 def run_task_state_tracking(cfg: T4LabConfig, device: torch.device) -> dict[str, Any]:
-    """Task 2: Non-abelian `S_5` (`|S_5|=120`) permutation composition (`r=2` vs `r=1` vs Softmax)."""
+    """Task 2: Non-abelian `S_5` (`|S_5|=120`) permutation composition (`r=2` vs `r=1` vs Softmax, in-dist + OOD `2*T`)."""
     gen = S5StateTrackingGenerator()
+    w_dt = torch.bfloat16 if (cfg.use_bf16 and device.type == "cuda") else torch.float32
+    ood_t = 2 * int(cfg.seq_len)
     s_fn = lambda b, t: gen.sample_batch(b, t, device=device)
     arms = [
-        ("softmax_ctrl", SoftmaxControlLM(gen.vocab_size, 2, cfg.d_model, cfg.num_heads, cfg.seq_len).to(device)),
-        ("op26_r1", build_option26_t4_model(T4ModelSpec(gen.vocab_size, 2, cfg.d_model, cfg.num_heads, 1, cfg.seq_len, True), torch.float32).to(device)),
-        ("op26_r2_unitary", build_option26_t4_model(T4ModelSpec(gen.vocab_size, 2, cfg.d_model, cfg.num_heads, 2, cfg.seq_len, True), torch.float32).to(device)),
+        ("softmax_ctrl", SoftmaxControlLM(gen.vocab_size, 2, cfg.d_model, cfg.num_heads, ood_t).to(device)),
+        ("op26_r1", build_option26_t4_model(T4ModelSpec(gen.vocab_size, 2, cfg.d_model, cfg.num_heads, 1, ood_t, True), w_dt).to(device)),
+        ("op26_r2_unitary", build_option26_t4_model(T4ModelSpec(gen.vocab_size, 2, cfg.d_model, cfg.num_heads, 2, ood_t, True), w_dt).to(device)),
     ]
-    return {"task": "state_tracking", "group": "S_5 (order 120)", "results": [_train_synthetic_arm(n, m, s_fn, cfg, device) for n, m in arms]}
+    return {"task": "state_tracking", "group": "S_5 (order 120)", "results": [_train_synthetic_arm(n, m, s_fn, cfg, device, ood_seq_len=ood_t) for n, m in arms]}
 
 
 def _run_fineweb_arm(
     arm_name: str,
     model: Option26HighwayGPT,
-    tr_loader: SimpleMemmapTokenLoader,
-    va_loader: SimpleMemmapTokenLoader,
+    tr_bin: Path | None,
+    va_bin: Path | None,
     cfg: T4LabConfig,
     device: torch.device,
     step_loss_fn: Any,
 ) -> dict[str, Any]:
-    use_amp = bool(cfg.use_fp16 and device.type == "cuda")
+    use_amp, amp_dt, use_scaler = _resolve_amp_mode(cfg, device)
+    vocab_sz = 512 if cfg.smoke else T4_FINEWEB_VOCAB
+    # Re-seed train & val loaders identically per arm so Arm 1 vs Arm 2 share exact batches (zero slice bias).
+    tr_loader = SimpleMemmapTokenLoader(None if cfg.smoke else tr_bin, vocab_size=vocab_sz, seed=cfg.seed)
+    va_loader = SimpleMemmapTokenLoader(None if cfg.smoke else va_bin, vocab_size=vocab_sz, seed=cfg.seed + 1)
     opt = torch.optim.AdamW(model.parameters(), lr=T4_DEFAULT_LR, betas=(0.8, 0.95), weight_decay=0.01)
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler, init_scale=256.0)
     t0 = time.perf_counter()
     extra_last: dict[str, Any] = {}
     for step in range(1, cfg.steps + 1):
         model.train()
         model.invalidate_eval_cache()
-        with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dt, enabled=use_amp):
             loss, extra_last = step_loss_fn(model, tr_loader, step)
         lv = _step_adamw_scaled(model, opt, scaler, loss, _lr_mult_linear_50(step, cfg.steps), T4_DEFAULT_LR)
         if step == 1 or step % max(1, cfg.steps // 5) == 0:
             print(f"[{cfg.task}][{arm_name}] step={step}/{cfg.steps} loss={lv:.4f} extra={extra_last}", flush=True)
     wall_s = time.perf_counter() - t0
-    val_ce = _eval_fineweb_ar(model, va_loader, cfg.batch_size, cfg.seq_len, device, use_amp, n_batches=2 if cfg.smoke else 8)
+    val_ce = _eval_fineweb_ar(model, va_loader, cfg.batch_size, cfg.seq_len, device, (use_amp, amp_dt), n_batches=2 if cfg.smoke else 32)
     return {"arm": arm_name, "val_ce": round(val_ce, 4), "wall_s": round(wall_s, 2), "last_extra": extra_last}
 
 
 def run_fineweb_task(cfg: T4LabConfig, device: torch.device, tr_bin: Path | None, va_bin: Path | None) -> dict[str, Any]:
     """Run FineWeb tasks 3-7 (`conv4_ablation`, `attn_ratio`, `next16_presence`, `deep_loop_sup`, `quantum_tst`)."""
     vocab_sz = 512 if cfg.smoke else T4_FINEWEB_VOCAB
-    tr_l = SimpleMemmapTokenLoader(None if cfg.smoke else tr_bin, vocab_size=vocab_sz, seed=cfg.seed)
-    va_l = SimpleMemmapTokenLoader(None if cfg.smoke else va_bin, vocab_size=vocab_sz, seed=cfg.seed + 1)
-    w_dt = torch.float16 if (cfg.use_fp16 and device.type == "cuda") else torch.float32
+    use_amp, amp_dt, _ = _resolve_amp_mode(cfg, device)
+    w_dt = amp_dt if use_amp else torch.float32
     results: list[dict[str, Any]] = []
 
     def _std_ar_fn(m: Option26HighwayGPT, ld: SimpleMemmapTokenLoader, _s: int) -> tuple[Tensor, dict[str, Any]]:
@@ -299,12 +362,12 @@ def run_fineweb_task(cfg: T4LabConfig, device: torch.device, tr_bin: Path | None
     if cfg.task == "conv4_ablation":
         for flag in (True, False):
             m = build_option26_t4_model(T4ModelSpec(vocab_sz, 4, cfg.d_model, cfg.num_heads, 2, cfg.seq_len, flag), w_dt).to(device)
-            results.append(_run_fineweb_arm(f"conv4_{flag}", m, tr_l, va_l, cfg, device, _std_ar_fn))
+            results.append(_run_fineweb_arm(f"conv4_{flag}", m, tr_bin, va_bin, cfg, device, _std_ar_fn))
     elif cfg.task == "attn_ratio":
         n_l = 4 if cfg.smoke else 8
         for ratio in ("3:1", "7:1"):
             m = build_option26_t4_model(T4ModelSpec(vocab_sz, n_l, cfg.d_model, cfg.num_heads, 2, cfg.seq_len, True, ratio), w_dt).to(device)
-            results.append(_run_fineweb_arm(f"ratio_{ratio}", m, tr_l, va_l, cfg, device, _std_ar_fn))
+            results.append(_run_fineweb_arm(f"ratio_{ratio}", m, tr_bin, va_bin, cfg, device, _std_ar_fn))
     elif cfg.task == "next16_presence":
         n_l = 4 if cfg.smoke else 6
         h_n = 4 if cfg.smoke else T4_NEXT_N_DEFAULT
@@ -320,7 +383,7 @@ def run_fineweb_task(cfg: T4LabConfig, device: torch.device, tr_bin: Path | None
                 l_aux = compute_next_n_presence_aux_loss(mod, x_beam, yb, horizon_n=h_n, slice_tokens=128)
                 return l_ar + float(cfg.aux_weight) * l_aux, {"ar": round(float(l_ar.item()), 4), "aux16": round(float(l_aux.item()), 4)}
 
-            results.append(_run_fineweb_arm(f"next{h_n}_aux_{use_aux}", m, tr_l, va_l, cfg, device, _aux_fn))
+            results.append(_run_fineweb_arm(f"next{h_n}_aux_{use_aux}", m, tr_bin, va_bin, cfg, device, _aux_fn))
     elif cfg.task == "deep_loop_sup":
         for deep_sup in (False, True):
             m = build_option26_t4_model(T4ModelSpec(vocab_sz, 4, cfg.d_model, cfg.num_heads, 2, cfg.seq_len, True), w_dt).to(device)
@@ -329,12 +392,14 @@ def run_fineweb_task(cfg: T4LabConfig, device: torch.device, tr_bin: Path | None
                 xb, yb = ld.sample_batch(cfg.batch_size, cfg.seq_len, device)
                 return forward_deep_loop_supervised(mod, xb, yb, num_loops=3, deep_supervision=_ds)
 
-            res = _run_fineweb_arm(f"deep_sup_{deep_sup}", m, tr_l, va_l, cfg, device, _loop_fn)
-            # Anytime evaluation across Loop 1, Loop 2, Loop 3 on validation batches
+            res = _run_fineweb_arm(f"deep_sup_{deep_sup}", m, tr_bin, va_bin, cfg, device, _loop_fn)
+            # Anytime evaluation across Loop 1, Loop 2, Loop 3 on identical fixed validation draw
+            va_any = SimpleMemmapTokenLoader(None if cfg.smoke else va_bin, vocab_size=vocab_sz, seed=cfg.seed + 1)
             m.eval()
             with torch.no_grad():
-                xb, yb = va_l.sample_batch(cfg.batch_size, cfg.seq_len, device)
-                _, lp_info = forward_deep_loop_supervised(m, xb, yb, num_loops=3, deep_supervision=True)
+                xb, yb = va_any.sample_batch(cfg.batch_size, cfg.seq_len, device)
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dt, enabled=use_amp):
+                    _, lp_info = forward_deep_loop_supervised(m, xb, yb, num_loops=3, deep_supervision=True)
             res["anytime_val_ce"] = lp_info
             results.append(res)
     elif cfg.task == "quantum_tst":
@@ -353,7 +418,7 @@ def run_fineweb_task(cfg: T4LabConfig, device: torch.device, tr_bin: Path | None
                 l_ar, _ = mod.forward_loss(xb, yb)
                 return l_ar, {"phase": "ar_s1"}
 
-            results.append(_run_fineweb_arm(mode, m, tr_l, va_l, cfg, device, _tst_fn))
+            results.append(_run_fineweb_arm(mode, m, tr_bin, va_bin, cfg, device, _tst_fn))
     return {"task": cfg.task, "results": results}
 
 
@@ -366,6 +431,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--d-model", type=int, default=256)
     p.add_argument("--num-heads", type=int, default=4)
     p.add_argument("--fp16", action="store_true", help="Enable Turing FP16 AMP + GradScaler on CUDA")
+    p.add_argument("--bf16", action="store_true", help="Enable native BF16 AMP + fused Triton kernels on sm_80+ GPUs")
     p.add_argument("--download-shard1", action="store_true", help="Auto-download FineWeb val+shard1 if missing")
     p.add_argument("--data-dir", type=str, default=str(REPO_ROOT / ".cache" / "fineweb_100M"))
     p.add_argument("--aux-weight", type=float, default=0.20)
@@ -392,7 +458,8 @@ def main() -> None:
             seq_len=64 if is_smoke else int(args.seq_len),
             d_model=64 if is_smoke else int(args.d_model),
             num_heads=2 if is_smoke else int(args.num_heads),
-            use_fp16=bool(args.fp16 and not is_smoke),
+            use_fp16=bool(args.fp16 and not args.bf16 and not is_smoke),
+            use_bf16=bool(args.bf16 and not is_smoke),
             data_dir=Path(args.data_dir),
             aux_weight=float(args.aux_weight),
             tst_phase1_frac=float(args.tst_phase1_frac),

@@ -95,25 +95,28 @@ def build_readout_variant(
     slice_tokens: int = 2048,
     rank: int = BENCH_RANK,
     quadrature_init: bool = False,
+    d_model: int = BENCH_D_MODEL,
+    num_heads: int = BENCH_NUM_HEADS,
 ) -> nn.Module:
-    """Instantiate one of the Option 2.6 readout variants cleanly for any `rank in (1, 2, 4)`."""
+    """Instantiate one of the Option 2.6 readout variants cleanly for any `rank in (1, 2, 4)` and `(d_model, num_heads)`."""
     r_int = int(rank)
+    d_m, n_h = int(d_model), int(num_heads)
     if variant == "0a_orig_born":
         return Option25ChunkedFlatBornReadout(strategy=strategy, valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=1024)
     if variant == "0b_orig_bach":
-        return Option26BachHermitianReadout(strategy=strategy, d_model=BENCH_D_MODEL, valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=1024)
+        return Option26BachHermitianReadout(strategy=strategy, d_model=d_m, valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=1024)
     if variant == "1a_fast_born":
         return Option26FastChunkedFlatBornReadout(strategy=strategy, valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=slice_tokens)
     if variant == "1b_fast_bach":
-        return Option26FastBachHermitianReadout(strategy=strategy, d_model=BENCH_D_MODEL, valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=slice_tokens)
+        return Option26FastBachHermitianReadout(strategy=strategy, d_model=d_m, valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=slice_tokens)
     if variant == "2a_r1_complex":
         return Option26R1TiedComplexBornReadout(
-            strategy=strategy, d_model=BENCH_D_MODEL, num_heads=BENCH_NUM_HEADS, rank=r_int,
+            strategy=strategy, d_model=d_m, num_heads=n_h, rank=r_int,
             valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=slice_tokens, save_ov_bf16=True,
         )
     if variant == "2b_r1_homodyne":
         ro = Option26R1TiedHomodyneBornReadout(
-            strategy=strategy, d_model=BENCH_D_MODEL, num_heads=BENCH_NUM_HEADS, rank=r_int,
+            strategy=strategy, d_model=d_m, num_heads=n_h, rank=r_int,
             valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=slice_tokens, use_cubic_coinc=True, save_scores_bf16=True,
         )
         if quadrature_init:
@@ -122,21 +125,21 @@ def build_readout_variant(
         return ro
     if variant == "2b_r1_homodyne_plus":
         return Option26R1HomodynePlusReadout(
-            d_model=BENCH_D_MODEL, num_heads=BENCH_NUM_HEADS, rank=r_int,
+            d_model=d_m, num_heads=n_h, rank=r_int,
             valid_vocab_size=BENCH_VALID_VOCAB, slice_tokens=slice_tokens, save_scores_bf16=True,
             quadrature_init=bool(quadrature_init),
         )
     if variant == "3a_a2s2_r1_ket":
         return Option26A2S2Readout(
-            frontend="r1_ket", d_model=BENCH_D_MODEL, num_heads=BENCH_NUM_HEADS, rank=r_int, valid_vocab_size=BENCH_VALID_VOCAB
+            frontend="r1_ket", d_model=d_m, num_heads=n_h, rank=r_int, valid_vocab_size=BENCH_VALID_VOCAB
         )
     if variant == "3b_a2s2_bach":
         return Option26A2S2Readout(
-            frontend="bach_hermitian", d_model=BENCH_D_MODEL, num_heads=BENCH_NUM_HEADS, rank=r_int, valid_vocab_size=BENCH_VALID_VOCAB
+            frontend="bach_hermitian", d_model=d_m, num_heads=n_h, rank=r_int, valid_vocab_size=BENCH_VALID_VOCAB
         )
     if variant == "3c_a2s2_r1_tied":
         ro_3c = Option26A2S2Readout(
-            frontend="r1_tied", d_model=BENCH_D_MODEL, num_heads=BENCH_NUM_HEADS, rank=r_int, valid_vocab_size=BENCH_VALID_VOCAB
+            frontend="r1_tied", d_model=d_m, num_heads=n_h, rank=r_int, valid_vocab_size=BENCH_VALID_VOCAB
         )
         if quadrature_init:
             ro_3c.apply_quadrature_init()

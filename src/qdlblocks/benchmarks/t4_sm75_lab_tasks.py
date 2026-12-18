@@ -63,16 +63,17 @@ T4_ROPE_BASE: float = 4096.0
 
 
 def configure_sm75_safe_mode(model: Option26HighwayGPT, work_dtype: torch.dtype) -> None:
-    """Disable BF16 Ampere Triton kernels and ensure zero `bfloat16` tensors on `sm_75` T4 / CPU."""
+    """Configure `work_dtype` emissions; disable BF16 Triton kernels only when `work_dtype != bfloat16`."""
     import qdlblocks.kernels.option25_triton_kernels as k25
     import qdlblocks.kernels.option26_s2_flat_triton as ks2
     import qdlblocks.kernels.option26_triton_kernels as k26
 
-    k25.HAS_TRITON = False
-    k26.HAS_TRITON = False
-    ks2.HAS_TRITON = False
+    if work_dtype != torch.bfloat16:
+        k25.HAS_TRITON = False
+        k26.HAS_TRITON = False
+        ks2.HAS_TRITON = False
 
-    # Keep master weights in fp32 (standard Turing fp16 AMP + GradScaler recipe) and emit work_dtype.
+    # Keep master weights in fp32 (exact AdamW / StiefelMuon updates) and emit work_dtype.
     model.float()
     embed = model.embed
 
