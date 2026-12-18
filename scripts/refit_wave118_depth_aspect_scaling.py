@@ -81,6 +81,10 @@ WAVE116_118_ANCHOR_SPECS: tuple[tuple[str, str, int, int, float, str], ...] = (
     ("w118_d3_20l512_cd65_500m", ".cache/live_logs/w118_d3_20l512_cd65_500m_results.json", 20, 512, 159_600_000.0, "w118_cd65"),
     ("w118_d4_24l512_cd65_500m", ".cache/live_logs/w118_d4_24l512_cd65_500m_results.json", 24, 512, 185_310_000.0, "w118_cd65"),
     ("w118_d5_8l768_cd65_500m", ".cache/live_logs/w118_d5_8l768_cd65_500m_results.json", 8, 768, 162_600_000.0, "w118_cd65"),
+    ("w120_flagship_24l512_1p6b", ".cache/live_logs/w120_flagship_24l512_1p6b_r2_results.json", 24, 512, 185_310_000.0, "w118_cd65"),
+    ("w121_a1_16l768_cd65_500m", ".cache/live_logs/w121_a1_16l768_cd65_500m_results.json", 16, 768, 278_290_000.0, "w121_clean"),
+    ("w121_a2_8l1024_mlp3_cd65_1p5b", ".cache/live_logs/w121_a2_8l1024_mlp3_cd65_1p5b_results.json", 8, 1024, 235_167_119.0, "w121_clean"),
+    ("w122_flagship_16l768_cd65_1p2b", ".cache/live_logs/w122_flagship_16l768_cd65_1p2b_res_results.json", 16, 768, 278_290_000.0, "w121_clean"),
 )
 
 ALL_RECIPE_TIERS: tuple[str, ...] = (
@@ -93,6 +97,7 @@ ALL_RECIPE_TIERS: tuple[str, ...] = (
     "w116_cd50",
     "w117_cd65",
     "w118_cd65",
+    "w121_clean",
 )
 
 # Candidate flagship architectures: (name, L, d_c, n_heads, mlp_exp, v5e1_tflops)
@@ -262,7 +267,7 @@ def _project_target_ladder(
     aspect_mode: str,
 ) -> list[dict[str, Any]]:
     """Project tokens, ExaFLOPs, and wall-hours to hit `target_off10m` under Wave 118 (`cd=0.65`) tier."""
-    w118_delta = float(fit["recipe_offsets"]["w118_cd65"])
+    w118_delta = float(fit["recipe_offsets"].get("w121_clean", fit["recipe_offsets"]["w118_cd65"]))
     rows: list[dict[str, Any]] = []
     for name, nl, dc, nh, mlp_exp, v5_tf in DEEP_FLAGSHIP_CANDIDATES:
         n_act, f_tok = _estimate_candidate_arch_stats(name, nl, dc, nh, mlp_exp)

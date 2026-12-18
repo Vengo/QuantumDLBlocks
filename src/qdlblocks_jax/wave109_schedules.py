@@ -291,10 +291,13 @@ def extract_streamer_state(
         streamer._locate_shard_and_pos(streamer.stream_cursors[0]) if streamer.stream_cursors else (0, 0)
     )
     tot_tok = max(1, int(streamer.total_tokens))
+    advs = list(getattr(streamer, "stream_advances", []))
     if tokens_seen is not None:
         epoch = max(0, int(tokens_seen) // tot_tok)
     elif int(getattr(streamer, "total_sampled_rows", 0)) == 0 or not streamer.stream_cursors:
         epoch = 0
+    elif len(advs) == len(streamer.stream_cursors) and sum(advs) > 0:
+        epoch = int(sum(int(a) for a in advs) // tot_tok)
     else:
         n_st = max(1, len(streamer.stream_cursors))
         stride = max(4096, tot_tok // n_st)
@@ -302,8 +305,9 @@ def extract_streamer_state(
             (int(c) - ((i * stride) % tot_tok)) % tot_tok for i, c in enumerate(streamer.stream_cursors)
         )
         epoch = int(adv_sum // tot_tok)
-    return {
+    out: dict[str, Any] = {
         "stream_cursors": [int(c) for c in streamer.stream_cursors],
+        "stream_advances": [int(a) for a in advs] if len(advs) == len(streamer.stream_cursors) else [0] * len(streamer.stream_cursors),
         "bos_snapped_rows": int(streamer.bos_snapped_rows),
         "total_sampled_rows": int(streamer.total_sampled_rows),
         "shard_lengths": [int(x) for x in streamer.shard_lengths],
@@ -312,10 +316,13 @@ def extract_streamer_state(
         "token_cursor": int(primary_cursor),
         "epoch": epoch,
     }
+    if hasattr(streamer, "corpus_coverage_stats"):
+        out["corpus_coverage"] = streamer.corpus_coverage_stats()
+    return out
 
 
 def restore_streamer_state_(streamer: BOSAlignedMultiShardStreamer | None, state: dict[str, Any] | None) -> None:
-    """Restore `BOSAlignedMultiShardStreamer` cursors from saved `streamer_state` with shard-count check."""
+    """Restore `BOSAlignedMultiShardStreamer` cursors & advance counters from saved `streamer_state`."""
     if streamer is None or state is None:
         return
     saved_lens = state.get("shard_lengths")
@@ -327,6 +334,11 @@ def restore_streamer_state_(streamer: BOSAlignedMultiShardStreamer | None, state
             )
     if "stream_cursors" in state and state["stream_cursors"]:
         streamer.stream_cursors = [int(c) % max(1, streamer.total_tokens) for c in state["stream_cursors"]]
+    saved_advs = state.get("stream_advances")
+    if isinstance(saved_advs, list) and len(saved_advs) == len(streamer.stream_cursors):
+        streamer.stream_advances = [int(a) for a in saved_advs]
+    elif hasattr(streamer, "stream_advances"):
+        streamer.stream_advances = [0] * len(streamer.stream_cursors)
     streamer.bos_snapped_rows = int(state.get("bos_snapped_rows", 0))
     streamer.total_sampled_rows = int(state.get("total_sampled_rows", 0))
 

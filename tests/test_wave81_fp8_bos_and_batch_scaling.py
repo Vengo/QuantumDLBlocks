@@ -109,6 +109,33 @@ def test_bos_aligned_multishard_streamer_modes() -> None:
     assert int((xb_h[:4, 0] == FINEWEB_BOS_TOKEN_ID).sum().item()) == 4
 
 
+def test_bos_aligned_multishard_streamer_round_robin_zero_overlap() -> None:
+    """Verify round-robin advances all `max_streams` evenly with zero stream-to-stream overlap."""
+    shards = discover_available_fineweb_shards(max_shards=2)
+    device = torch.device("cpu")
+    n_streams = 64
+    s = BOSAlignedMultiShardStreamer(shard_paths=shards, packing_mode="bos_aligned_100pct", max_streams=n_streams)
+    init_cursors = list(s.stream_cursors)
+
+    # Mix batch sizes smaller and larger than `n_streams` (2, 4, 8, 32, 80) across full round-robin sweeps.
+    total_rows = 0
+    for step_i, bsz in enumerate([2, 2, 4, 4, 8, 8, 32, 32, 36]):
+        xb, yb, _ = s.sample_sequential_batch(step_i, batch_size=bsz, seq_len=256, device=device)
+        assert xb.shape == (bsz, 256) and yb.shape == (bsz, 256)
+        total_rows += bsz
+    assert total_rows == 128 and s.total_sampled_rows == 128
+    assert len(s.stream_cursors) == n_streams  # Never injects colliding extra cursors
+
+    # Every single one of the 64 streams must have advanced (zero untouched streams) without overtaking its neighbor.
+    assert all(adv > 0 for adv in s.stream_advances)
+    assert all(cur != init for cur, init in zip(s.stream_cursors, init_cursors))
+    cov = s.corpus_coverage_stats()
+    assert cov["num_streams"] == n_streams
+    assert cov["min_stream_advance_tokens"] > 0
+    assert cov["stream_overlap_detected"] is False
+    assert cov["max_stream_advance_tokens"] < cov["stream_stride_tokens"]
+
+
 def test_mccandlish_lr_law_and_8xh100_projections() -> None:
     """Verify saturating `sqrt(B)` step-size scaling & `8xH100 80GB` zero-OOM batch envelopes."""
     r16 = compute_mccandlish_large_batch_lr_scale(16384)

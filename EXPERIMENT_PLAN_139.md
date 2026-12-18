@@ -65,4 +65,30 @@ Wave 120 introduces zero new model/loss/schedule code and reuses all verified fr
 
 ---
 
-## 6. Results & Flagship Verdict *(Pending Wave 120 Completion)*
+## 6. Certified Wave 120 Results & Forensic Diagnosis (`2026-12-15`)
+
+`w120_flagship_24l512_1p6b` completed all **`1,600,126,976` FineWeb tokens** cleanly on `tpu_w120_slot1` (`V5E1`, `0` NaN skips, `26,354 tok/s`, `3.28 GB` HBM; resumed cleanly from the `1.20B` `.resume.pt` bundle after a host-RAM OOM inside the extra `1.40B` milestone EMA eval, matching pre-resume `1.30B` `Rep64K` to `0.0002` nats). Both `1.40B` EMA and `1.60B` final EMA checkpoints were harvested locally into `.cache/checkpoints/wave120/`, `tpu_w120_slot1` was terminated (`colab sessions == 0`), and both checkpoints were certified locally on Official `10,485,760`-token FineWeb Shard-0 (`INT8_DELTA == 0.00e+00`).
+
+### 6.1 Certified Wave 120 Official `10.49M` Results vs. Wave 115 Flagship
+
+| Checkpoint | Tokens / FLOPs | `Rep64K` EMA | **Off `10.49M` (`baseline`)** | **Off `10.49M` (`carry_kv_only`)** | **Off `10.49M` (`carry_kv_wy`)** | Best Top-1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`W120` `24L×512` `1.40B`** | `1.40B` / `3.12 EF` | `3.371834` | `3.369402` (`PPL 29.06`) | **`3.357913`** (`PPL 28.73`, `-0.0115`) | `3.369880` (`+0.0005` WY drift) | `37.61%` |
+| **`W120` `24L×512` `1.60B`** | `1.60B` / `3.57 EF` | `3.350332` | **`3.346848`** (`PPL 28.41`) | **`3.339577`** (`PPL 28.21`, `-0.0073`) | — | **`37.82%`** |
+| *Ref `W115` `8L×1024 mlp3`* | `1.90B` / `4.98 EF` | `3.304821` | `3.299371` (`PPL 27.10`) | — | **`3.262895`** (`PPL 26.13`, `-0.0365`) | `38.53%` |
+
+*Diagnostic Artifacts*: `.cache/diagnostics/w120_24l512_1p6b_official10m_{baseline,carry_kv_only}_eval.json`, `.cache/diagnostics/w120_24l512_tok1400m_official10m_{baseline,p4_carry,carry_kv_only}_eval.json`, `.cache/diagnostics/wave120_depth_aspect_scaling.json`.
+
+### 6.2 Three Crucial Scientific Discoveries From Wave 120
+
+1. **Smoking Gun — `d_c = 512` Readout & `beta_cap = 64.0` Saturation Past `1.10B` Tokens**:
+   - At `500M` (`W118-D4`), `24L×512` finished unsaturated at `beta = 34.41` (`g_r = 3.90`, `Rep64K = 3.4834`).
+   - In `W120`, `24L×512` slammed straight into the hard **`beta_cap = 2 * sqrt(2 * 512) = 64.0`** ceiling around `1.10B` tokens (`beta = 63.30 → 63.89 → 63.78` flatlined for the entire final `500M` tokens) while readout gradient norm `g_r` surged to **`5.64`** (`+45%` higher than `W115`'s `4.00`).
+   - By contrast, Wave 115 `8L×1024` (`d_ri = 2048`, `beta_cap = 90.51`) stayed completely unsaturated (`beta = 87.02`, `g_r = 4.00`) all the way to `1.90B`, pulling ahead of `24L×512` already at `200M–400M` plateau (`3.784` vs `3.833`) and delivering a massive `-0.200` quench.
+2. **Deep-Model `P4` Carry Mode Discovery (`carry_kv_only` Beats `carry_kv_wy` at `24L`)**:
+   - On `24L×512 @ 1.40B`, carrying `6` stacked Compact-WY layers (`carry_kv_wy / continuous`: `3.3699`) drifted `+0.0120` nats worse than **`carry_kv_only / continuous` (`3.3579`)**, and `window_capped` RoPE lost `+0.0434` vs `continuous` (`3.3873` vs `3.3439` on the `0.52M` diagnostic).
+   - At `1.60B`, `24L×512` only gained `-0.0073` from `carry_kv_only` (`3.3468 → 3.3396`) vs `8L×1024`'s `-0.0365` (`3.2994 → 3.2629`), showing that `d_c = 512` readout saturation also compresses late-horizon `P4` carry gains.
+3. **Updated 40-Anchor Scaling Verdict (`scripts/refit_wave118_depth_aspect_scaling.py`, `R² = 0.99262, RMSE = 0.02010`)**:
+   - Deep-narrow `d_c = 512` excels at short horizons (`<= 500M`), while **wider deep models (`d_c = 768` with `beta_cap = 78.4` / `37.4%` MFU, or `d_c = 1024` with `beta_cap = 90.5` / `39.5%` MFU)** are required to break `< 3.26` and push toward `< 3.20` cleanly without readout saturation.
+   - Top next candidates: **`16L×768`** (`278.4M` active, `d_real/L = 96.0`, projected `< 3.270` in `1.42B` tokens / `17.4h` on `V5E1`) or **`12L×1024 (mlp=3.0)`** (`321M` active, `d_real/L = 171`, `beta_cap = 90.5`, `39.5%` MFU), plus testing raising `beta_cap` (`2.0 → 3.0 * sqrt(2*d_c)`) if we ever revisit `d_c = 512`.
+

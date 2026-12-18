@@ -87,6 +87,7 @@ from qdlblocks_jax.wave109_schedules import (  # noqa: E402
     resolve_wave109_num_shards,
     resolve_wave109_step_bucket,
     resolve_wave109_window_stage,
+    restore_streamer_state_,
     run_step0_zero_peek_eval,
     save_wave109_resume_bundle,
 )
@@ -502,7 +503,9 @@ def _write_synthetic_fineweb_shard(path: Path, n_tok: int, seed: int) -> Path:
 def test_wave109_streamer_epoch_repeat_count_zero_at_step0(tmp_path: Path) -> None:
     """Verify `extract_streamer_state()['epoch']` is `0` at Step 0 even with `max_streams=16`."""
     shards = tuple(_write_synthetic_fineweb_shard(tmp_path / f"fw_{i:02d}.bin", 16_384, 100 + i) for i in range(4))
-    streamer = BOSAlignedMultiShardStreamer(shard_paths=shards, packing_mode="bos_aligned_100pct", max_streams=16)
+    streamer = BOSAlignedMultiShardStreamer(
+        shard_paths=shards, packing_mode="bos_aligned_100pct", max_streams=16, bos_lookahead=256
+    )
     tot = int(streamer.total_tokens)
     assert tot == 4 * 16_384
     assert extract_streamer_state(streamer)["epoch"] == 0  # type: ignore[index]
@@ -524,6 +527,21 @@ def test_wave109_streamer_epoch_repeat_count_zero_at_step0(tmp_path: Path) -> No
         p_r1 = tmp_path / "r1.resume.pt"
         save_wave109_resume_bundle(p_r1, params, opt_state, aux, ema_off, streamer, {"step": 100, "tokens_seen": tot + 64})
         assert load_wave109_resume_bundle(p_r1)["epoch_repeat_count"] == 1
+
+        # Verify micro-batch < max_streams round-robin + stream_advances resume round-trip
+        for step_i in range(8):
+            streamer.sample_sequential_batch(step_i, batch_size=2, seq_len=64, device=torch.device("cpu"))
+        assert streamer.total_sampled_rows == 16
+        assert all(adv > 0 for adv in streamer.stream_advances)
+        st_saved = extract_streamer_state(streamer)
+        assert st_saved is not None
+        assert st_saved["corpus_coverage"]["stream_overlap_detected"] is False
+        assert st_saved["corpus_coverage"]["min_stream_advance_tokens"] > 0
+        streamer_restored = BOSAlignedMultiShardStreamer(shard_paths=shards, packing_mode="bos_aligned_100pct", max_streams=16)
+        restore_streamer_state_(streamer_restored, st_saved)
+        assert streamer_restored.stream_cursors == streamer.stream_cursors
+        assert streamer_restored.stream_advances == streamer.stream_advances
+        assert streamer_restored.total_sampled_rows == streamer.total_sampled_rows
     finally:
         ema_off.close()
 

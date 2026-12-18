@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import gc
 import json
 import math
 from pathlib import Path
@@ -175,6 +176,36 @@ def _build_w114_cfg(
     return Wave114JaxModelConfig(base=w112_c, gate_mode=str(args.gate_mode))
 
 
+_W114_EVAL_FN_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def _get_cached_w114_eval_fn(cfg: Wave114JaxModelConfig) -> Any:
+    """Return a JIT-compiled Wave 114 eval step taking `(hw, aux_state, xm, ym)` as runtime args."""
+    w109_c = cfg.base.base.base
+    key = (
+        int(w109_c.num_layers),
+        int(w109_c.d_c),
+        int(w109_c.n_heads),
+        int(w109_c.attn_cfg.window_size),
+        str(w109_c.window_pattern),
+        str(cfg.gate_mode),
+        str(cfg.base.entangler_mode),
+        str(cfg.base.wy_mode),
+        str(cfg.base.base.skip_mode),
+    )
+    fn = _W114_EVAL_FN_CACHE.get(key)
+    if fn is None:
+        if len(_W114_EVAL_FN_CACHE) >= 2:
+            _W114_EVAL_FN_CACHE.clear()
+        fn = jax.jit(
+            lambda hw_arg, aux_arg, xm, ym: wave114_forward_loss_from_hoisted(
+                hw_arg, xm, ym, cfg, aux_state=aux_arg, eval_mode=True, return_aux=False
+            )
+        )
+        _W114_EVAL_FN_CACHE[key] = fn
+    return fn
+
+
 def _eval_rep64k_w114_jax(
     params: dict[str, Any],
     aux_state: dict[str, Any] | None,
@@ -185,13 +216,12 @@ def _eval_rep64k_w114_jax(
     hw = prepare_wave114_step_weights(params, aux_state, cfg, eval_mode=True)
     x_all, y_all = eval_pack
     n_seq, bsz, losses = int(x_all.shape[0]), 2, []
-    eval_fn = jax.jit(
-        lambda xm, ym: wave114_forward_loss_from_hoisted(hw, xm, ym, cfg, aux_state=aux_state, eval_mode=True, return_aux=False)
-    )
+    eval_fn = _get_cached_w114_eval_fn(cfg)
     for i in range(0, n_seq, bsz):
         xm = jnp.asarray(x_all[i : i + bsz].numpy(), dtype=jnp.int32)
         ym = jnp.asarray(y_all[i : i + bsz].numpy(), dtype=jnp.int32)
-        losses.append(float(eval_fn(xm, ym)))
+        losses.append(float(eval_fn(hw, aux_state, xm, ym)))
+    del hw
     ce = float(np.mean(losses))
     return {"val_ce": ce, "val_ppl": float(pow(math.e, min(ce, 20.0)))}
 
@@ -624,11 +654,21 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
         if prefetcher is not None:
             prefetcher.close()
 
+    skipped_nan_steps = int(opt_state["skipped_steps"])
+    compiled_cache.clear()
+    _W114_EVAL_FN_CACHE.clear()
+    del opt_state
+    gc.collect()
+    if HAS_JAX:
+        jax.clear_caches()
+
     fin_win, fin_pat = resolve_wave109_window_stage(1.0, sched_cfg, 256, "3:1")
     fin_eval_c = _build_w114_cfg(args, (False, 2, 2048, fin_win, fin_pat), 0.0)
     ema_off.wait_pending()
     ema_params = ema_off.export_params()
     ema_off.close()
+    spec.ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ema_ckpt = save_wave114_checkpoint_as_torch_pt(ema_params, fin_eval_c, spec.ckpt_dir / f"{spec.run_key}_ema_final.pt", aux_state)
     raw_final = _eval_rep64k_w114_jax(params, aux_state, fin_eval_c, eval_pack)
     ema_final = _eval_rep64k_w114_jax(ema_params, aux_state, fin_eval_c, eval_pack)
     iso_raw = compute_manifold_orthogonality_errors(params)
@@ -638,8 +678,6 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
     f_tok = float(fl_fin.get("model_flops_per_tok", fl_fin.get("active_total_flops_per_tok", 0.0)))
     mfu_pct = 100.0 * (steady_tps * f_tok / 1.0e12) / peak_tf
 
-    spec.ckpt_dir.mkdir(parents=True, exist_ok=True)
-    ema_ckpt = save_wave114_checkpoint_as_torch_pt(ema_params, fin_eval_c, spec.ckpt_dir / f"{spec.run_key}_ema_final.pt", aux_state)
     logger.log_eval(step, {**ema_final, "tokens_M": tokens_seen / 1.0e6, "eval_scope": "rep64k", "tok_per_s": steady_tps})
     res = {
         "run_key": spec.run_key,
@@ -664,7 +702,7 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
         "emeans_refresh_tau": float(args.emeans_refresh_tau),
         "tokens_seen": int(tokens_seen),
         "steps": int(step),
-        "skipped_nan_steps": int(opt_state["skipped_steps"]),
+        "skipped_nan_steps": int(skipped_nan_steps),
         "wall_s": round(time.perf_counter() - t_run_start, 2),
         "steady_tok_per_s": round(steady_tps, 2),
         "model_mfu_pct": round(mfu_pct, 3),
@@ -676,6 +714,7 @@ def run_wave114_training(args: argparse.Namespace) -> dict[str, Any]:
         "rep64k_ema_final": ema_final,
         "ema_ckpt": str(ema_ckpt),
         "resume_ckpt": str(resume_path),
+        "corpus_coverage": streamer.corpus_coverage_stats(),
         "milestones": milestone_records,
         "eval_history": eval_history,
         "completed": True,
