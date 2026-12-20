@@ -73,6 +73,20 @@ OPT26_COMPLETED_CATALOG: tuple[tuple[str, str, int, float, float, float, str], .
     ("exp5_op26_16l_r2_depth_ramp_v2_lin50_1b_clean", "Opt2.6 3090 16L DepthRamp v2 Clean 1B Lin50%", 16, 178.54, 231.80, 1000.01, "#00f5d4"),
     ("exp6_op26_8l768_r2_bramp16_32_64_lin50_200m", "Opt2.6 3090 8Lx768 DepthRamp BRamp 16->32->64K 200M", 8, 200.79, 279.82, 200.05, "#38bdf8"),
     ("exp6_op26_16l512_r2_depthramp_v2_tst35_lin50_250m", "Opt2.6 3090 16Lx512 DepthRamp v2 + TST35% 250M", 16, 178.54, 231.80, 250.00, "#fb7185"),
+    ("atg_8l2048_b2_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm B2 (Complex U1) 150M", 8, 236.67, 288.18, 200.05, "#94a3b8"),
+    ("atg_8l2048_b1_poly_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm B1-poly (Real AA) 150M", 8, 236.67, 288.18, 200.05, "#34d399"),
+    ("atg_8l2048_b1_pure_rope2048_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm B1-pure (Real r2) 200M", 8, 236.67, 288.18, 200.05, "#fbbf24"),
+    ("atg_8l2048_o26_readout_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm O26-Readout (Tied 2b+) 200M", 8, 173.69, 225.20, 200.05, "#c084fc"),
+    ("atg_8l2048_c1_fd_bypass_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm C1 (B1-poly + FD Bypass) 200M", 8, 236.74, 288.25, 200.05, "#f472b6"),
+    ("atg_8l2048_c2_gdn2_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm C2 (B1-poly + 3:1 GDN-2, 0 WY) 200M", 8, 245.10, 296.61, 200.05, "#fb923c"),
+    ("atg_8l2048_d1_hadamard_keys_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm D1 (B1-poly + Hadamard Keys) 150M", 8, 236.67, 288.18, 200.05, "#2dd4bf"),
+    ("atg_8l2048_d2_qv_gate_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm D2 (B1-poly + Q-V Gate) 150M", 8, 253.46, 304.97, 200.05, "#818cf8"),
+    ("atg_8l2048_e1_real_wy64_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm E1 (B1-poly + Real Compact-WY64) 200M", 8, 240.93, 292.44, 200.05, "#10b981"),
+    ("atg_8l2048_e2_no_z_rmsnorm_bramp16_32_64_lin50_200m", "ATG 3090 8Lx2048r Arm E2 (B1-poly + No-Z RMSNorm) 200M", 8, 236.68, 288.19, 200.05, "#f59e0b"),
+    ("sr1_8l1024_sr0_c2_nowy_lin65m10_330m", "SR-0 3090 8Lx1024r Arm C2 (No-WY Anchor, Lin65%m10) 330M", 8, 98.94, 150.45, 330.06, "#38bdf8"),
+    ("sr1_8l1024_sr1_mudd_anvil2_lin65m10_330m", "SR-1 3090 8Lx1024r (MUDD + ANVIL2 Twin-Rail, Lin65%m10) 330M", 8, 99.17, 150.69, 330.06, "#f43f5e"),
+    ("sr1b_8l1024_sr1a_anvil2_lin65m10_330m", "SR-1a 3090 8Lx1024r (ANVIL2 Twin-Rail Alone, Lin65%m10) 330M", 8, 98.94, 150.45, 330.06, "#22c55e"),
+    ("sr1b_8l1024_sr1b_mudd_norm_lin65m10_330m", "SR-1b 3090 8Lx1024r (Norm-Preserving MUDD 1xLR, Lin65%m10) 330M", 8, 99.17, 150.69, 330.06, "#a855f7"),
 )
 
 OPT26_INFLIGHT_CATALOG: tuple[tuple[str, str, str, float, str], ...] = (
@@ -152,13 +166,13 @@ def _extract_clean_evals_from_json(
         e_rep = m.get("ema_rep64k") or {}
         r_off = m.get("raw_official_10m") or {}
         e_off = m.get("ema_official_10m") or {}
-        off_ce = _best_ce_from_pair(r_off.get("val_ce"), e_off.get("val_ce"))
-        rep_ce = _best_ce_from_pair(r_rep.get("val_ce"), e_rep.get("val_ce"))
+        off_ce = _best_ce_from_pair(r_off.get("val_ce") or r_off.get("ce"), e_off.get("val_ce") or e_off.get("ce"))
+        rep_ce = _best_ce_from_pair(r_rep.get("val_ce") or r_rep.get("ce"), e_rep.get("val_ce") or e_rep.get("ce"))
         ce_best = off_ce if off_ce is not None else rep_ce
         if ce_best is None:
             continue
-        top1_off = float(e_off.get("top1_acc") or r_off.get("top1_acc") or 0.0)
-        top1_rep = float(e_rep.get("top1_acc") or r_rep.get("top1_acc") or 0.0)
+        top1_off = float(e_off.get("top1_acc") or e_off.get("top1") or r_off.get("top1_acc") or r_off.get("top1") or 0.0)
+        top1_rep = float(e_rep.get("top1_acc") or e_rep.get("top1") or r_rep.get("top1_acc") or r_rep.get("top1") or 0.0)
         diag = m.get("diagnostics") or {}
         # Always emit a continuous screening curve point so every milestone plots cleanly.
         by_tok[round(tok_m, 2)] = _build_eval_point(
@@ -550,6 +564,7 @@ def sync_option26_runs(
         # 1. Completed runs from .cache/live_logs/*_results.json (or .cache/*.json)
         for rkey, slabel, n_l, act_m, tot_m, tgt_m, col in OPT26_COMPLETED_CATALOG:
             cand_paths = [
+                REPO_ROOT / ".cache" / "atg_real_hilbert" / f"{rkey}.json",
                 DEFAULT_LIVE_LOGS_DIR / f"{rkey}_results.json",
                 REPO_ROOT / ".cache" / f"{rkey}.json",
             ]

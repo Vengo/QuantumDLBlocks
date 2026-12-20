@@ -209,7 +209,7 @@ def apply_su2_cayley_mirror_skip_torch(
 
 
 def _psi0_highway_eager(x_ri: Tensor, x0_unit: Tensor, theta_scalar: Tensor) -> Tensor:
-    xf, th = x_ri.float(), theta_scalar.float()
+    xf, th = x_ri.float(), theta_scalar.float().reshape(1, 1, 1)
     th_eff = th * torch.rsqrt(1.0 + (th / W110_CUDA_PSI0_MAX_THETA) ** 2)
     nx = torch.sqrt((xf * xf).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)
     m = torch.cos(th_eff) * xf + torch.sin(th_eff) * (x0_unit * nx)

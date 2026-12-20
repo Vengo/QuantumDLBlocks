@@ -92,6 +92,11 @@ class Wave110CudaOptimConfig:
     grad_clip_norm: float = W110_OPT_GRAD_CLIP_NORM
     ema_horizon_tokens: int = W110_OPT_EMA_HORIZON_TOKENS
     ema_update_every_tokens: int = W110_OPT_EMA_UPDATE_TOKENS
+    use_twin_rail_muon: bool = False
+    rail_fast_beta: float = 0.85
+    rail_slow_beta: float = 0.98
+    rail_fast_weight: float = 0.4385
+    rail_engage_step: int = 64
 
     def __post_init__(self) -> None:
         if str(self.wd_mode) not in W110_OPT_VALID_WD_MODES:
@@ -116,13 +121,17 @@ def _classify_w110_cuda_param(name: str, shape: tuple[int, ...], all_names: set[
         return "real_unitary"
     if any(k in low for k in ("povm_theta", "lo_bias", "vac_proj", "lo_proj")):
         return "povm"
+    if "mudd_gate_" in low:
+        return "mudd_gate"
     if name.endswith("_re") and (name[:-3] + "_im") in all_names and len(shape) in (2, 3):
         is_unit = any(k in low for k in W110_OPT_UNITARY_MARKERS)
         return "complex_unitary_re" if is_unit else "complex_free_re"
     if name.endswith("_im") and (name[:-3] + "_re") in all_names and len(shape) in (2, 3):
         is_unit = any(k in low for k in W110_OPT_UNITARY_MARKERS)
         return "complex_unitary_im" if is_unit else "complex_free_im"
-    if len(shape) >= 2 and min(shape[-2], shape[-1]) >= W110_OPT_REAL_MUON_MIN_DIM and "gate" not in low:
+    if len(shape) in (2, 3) and min(shape[-2], shape[-1]) >= W110_OPT_REAL_MUON_MIN_DIM and "gate" not in low:
+        if any(k in low for k in ("stiefel_up", "real_unitary")):
+            return "real_unitary"
         return "real_muon"
     return "scalar"
 
@@ -145,6 +154,7 @@ def resolve_wave110_cuda_lrs(d_c: int, cfg: Wave110CudaOptimConfig) -> dict[str,
         "head_root": float(cfg.head_root_lr) if float(cfg.head_root_lr) > 0.0 else adam_base * W110_OPT_ADAM_HEAD_MULT * ws,
         "head_fine": float(cfg.head_fine_lr) if float(cfg.head_fine_lr) > 0.0 else adam_base * W110_OPT_ADAM_HEAD_MULT * ws,
         "povm": adam_base * W110_OPT_ADAM_POVM_MULT,
+        "mudd_gate": adam_base,
         "scalar": adam_base * W110_OPT_ADAM_SCALAR_MULT,
         "beta": beta_base,
         "coinc": float(cfg.coinc_lr) if float(cfg.coinc_lr) > 0.0 else beta_base,
@@ -275,12 +285,58 @@ def _polar_retract_real_ns2_torch(w: Tensor, n_steps: int = W110_OPT_NS_STEPS) -
     return xb.to(w.dtype)
 
 
-def _apply_wd_step(p: Tensor, upd: Tensor, lr_step: float, wd: float, wd_mode: str) -> Tensor:
+def _real_unitary_step_kernel_eager(w_s: Tensor, g_s: Tensor, b_s: Tensor, hp_t: Tensor) -> tuple[Tensor, Tensor]:
+    """Fused batched Real Stiefel (`O(m, n)`, `m >= n`) Riemannian `StiefelMuon` + `NS-2` step."""
+    lr_muon = hp_t[0]
+    mom = hp_t[1]
+    one_m = 1.0 - mom
+    b_raw = (mom * b_s.float() + one_m * g_s.float()).to(b_s.dtype)
+    bt = _project_real_tangent_torch(w_s, b_raw)
+    g_raw = (one_m * g_s.float() + mom * bt.float()).to(g_s.dtype)
+    gt = _project_real_tangent_torch(w_s, g_raw)
+    ut = _project_real_tangent_torch(w_s, _polar_express_real_eager(gt))
+    x0 = (w_s.float() - lr_muon * ut.float()).to(w_s.dtype)
+    wn = _polar_retract_real_ns2_torch(x0, W110_OPT_NS_STEPS)
+    bt = _project_real_tangent_torch(wn, bt)
+    return wn, bt
+
+
+_real_unitary_step_kernel_compiled = torch.compile(_real_unitary_step_kernel_eager, dynamic=True)
+
+
+def _real_unitary_twin_rail_step_kernel_eager(
+    w_s: Tensor, g_s: Tensor, bf_s: Tensor, bs_s: Tensor, hp_t: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Fused batched Real Stiefel (`O(m, n)`, `m >= n`) ANVIL2 Twin-Rail Riemannian `StiefelMuon` + `NS-2` step."""
+    lr_muon, mom, b_fast, b_slow, w_rail = hp_t[0], hp_t[1], hp_t[2], hp_t[3], hp_t[4]
+    bf_t = _project_real_tangent_torch(w_s, (b_fast * bf_s.float() + (1.0 - b_fast) * g_s.float()).to(bf_s.dtype))
+    bs_t = _project_real_tangent_torch(w_s, (b_slow * bs_s.float() + (1.0 - b_slow) * g_s.float()).to(bs_s.dtype))
+    b_blend = w_rail * bf_t.float() + (1.0 - w_rail) * bs_t.float()
+    g_raw = ((1.0 - mom) * g_s.float() + mom * b_blend).to(g_s.dtype)
+    gt = _project_real_tangent_torch(w_s, g_raw)
+    ut = _project_real_tangent_torch(w_s, _polar_express_real_eager(gt))
+    x0 = (w_s.float() - lr_muon * ut.float()).to(w_s.dtype)
+    wn = _polar_retract_real_ns2_torch(x0, W110_OPT_NS_STEPS)
+    return wn, _project_real_tangent_torch(wn, bf_t), _project_real_tangent_torch(wn, bs_t)
+
+
+_real_unitary_twin_rail_step_kernel_compiled = torch.compile(_real_unitary_twin_rail_step_kernel_eager, dynamic=True)
+
+
+def _apply_wd_step(
+    p: Tensor,
+    upd: Tensor,
+    lr_step: float,
+    wd: float,
+    wd_mode: str,
+    gate_tensor: Tensor | None = None,
+) -> Tensor:
     pf, uf = p.float(), upd.float()
     if float(wd) <= 0.0:
         return (pf - lr_step * uf).to(p.dtype)
     if str(wd_mode) == "cautious":
-        dec = torch.where((pf * uf) > 0.0, float(wd) * pf, pf.new_zeros(()))
+        gf = gate_tensor.float() if gate_tensor is not None else uf
+        dec = torch.where((pf * gf) > 0.0, float(wd) * pf, pf.new_zeros(()))
         return (pf - lr_step * (uf + dec)).to(p.dtype)
     return (pf * (1.0 - lr_step * float(wd)) - lr_step * uf).to(p.dtype)
 
@@ -298,6 +354,7 @@ class Wave110CudaRiemannianOptimizer:
         self.step_count: int = 0
         self.skipped_steps: int = 0
         self.muon_buf: dict[str, Tensor] = {}
+        self.muon_slow_buf: dict[str, Tensor] = {}
         self.adam_m: dict[str, Tensor] = {}
         self.adam_v: dict[str, Tensor] = {}
 
@@ -306,12 +363,16 @@ class Wave110CudaRiemannianOptimizer:
             bkt = self.buckets[name]
             if bkt in muon_bkts:
                 self.muon_buf[name] = torch.zeros_like(p.data)
+                if bool(self.cfg.use_twin_rail_muon) and bkt in ("real_unitary", "real_muon"):
+                    self.muon_slow_buf[name] = torch.zeros_like(p.data)
             else:
                 self.adam_m[name] = torch.zeros(p.shape, device=p.device, dtype=torch.float32)
                 self.adam_v[name] = torch.zeros(p.shape, device=p.device, dtype=torch.float32)
 
         self._unitary_groups: dict[tuple[int, int, bool], list[tuple[str, str, int]]] = {}
         self._free_groups: dict[tuple[int, int], list[tuple[str, str, int, bool]]] = {}
+        self._real_unitary_groups: dict[tuple[int, int], list[tuple[str, int, bool]]] = {}
+        self._real_muon_groups: dict[tuple[int, int], list[tuple[str, int, bool]]] = {}
         self._real_unitary: list[str] = []
         self._real_muon: list[str] = []
         self._adam_by_bkt: dict[str, list[str]] = {}
@@ -327,11 +388,34 @@ class Wave110CudaRiemannianOptimizer:
                 m, n = shp[-2], shp[-1]
                 self._free_groups.setdefault((max(m, n), min(m, n)), []).append((name, name[:-3] + "_im", n_sl, m < n))
             elif bkt == "real_unitary":
+                n_sl = shp[0] if len(shp) == 3 else 0
+                m, n = shp[-2], shp[-1]
                 self._real_unitary.append(name)
+                self._real_unitary_groups.setdefault((max(m, n), min(m, n)), []).append((name, n_sl, m < n))
             elif bkt == "real_muon":
+                n_sl = shp[0] if len(shp) == 3 else 0
+                m, n = shp[-2], shp[-1]
                 self._real_muon.append(name)
+                self._real_muon_groups.setdefault((max(m, n), min(m, n)), []).append((name, n_sl, m < n))
             elif bkt not in ("complex_unitary_im", "complex_free_im"):
                 self._adam_by_bkt.setdefault(bkt, []).append(name)
+
+    def audit_short_side_grams(self) -> list[dict[str, Any]]:
+        """Report `(bucket, shape, gram_dim, flipped)` for every Muon/Stiefel matrix (asserting `gram_dim == min(m, n)`)."""
+        rows: list[dict[str, Any]] = []
+        for (m_hi, n_lo), items in self._real_unitary_groups.items():
+            for name, n_sl, flip in items:
+                rows.append({"name": name, "bucket": "real_unitary", "shape": list(self.named_params[name].shape), "gram_dim": n_lo, "flipped": flip, "slices": max(1, n_sl)})
+        for (m_hi, n_lo), items in self._real_muon_groups.items():
+            for name, n_sl, flip in items:
+                rows.append({"name": name, "bucket": "real_muon", "shape": list(self.named_params[name].shape), "gram_dim": n_lo, "flipped": flip, "slices": max(1, n_sl)})
+        for (m_hi, n_lo, flip), items in self._unitary_groups.items():
+            for nr, _, n_sl in items:
+                rows.append({"name": nr, "bucket": "complex_unitary", "shape": list(self.named_params[nr].shape), "gram_dim": n_lo, "flipped": flip, "slices": max(1, n_sl)})
+        for (m_hi, n_lo), items in self._free_groups.items():
+            for nr, _, n_sl, flip in items:
+                rows.append({"name": nr, "bucket": "complex_free", "shape": list(self.named_params[nr].shape), "gram_dim": n_lo, "flipped": flip, "slices": max(1, n_sl)})
+        return rows
 
     def zero_grad(self) -> None:
         for p in self.named_params.values():
@@ -470,40 +554,91 @@ class Wave110CudaRiemannianOptimizer:
 
     def _step_real_muon(self, lr_muon: float, mom: float) -> None:
         one_m, wd, wd_mode = 1.0 - mom, float(self.cfg.muon_wd), str(self.cfg.wd_mode)
-        for name in self._real_unitary:
-            p = self.named_params[name]
-            if p.grad is None:
+        twin = bool(self.cfg.use_twin_rail_muon)
+        b_fast, b_slow = float(self.cfg.rail_fast_beta), float(self.cfg.rail_slow_beta)
+        w_rail = 1.0 if self.step_count < int(self.cfg.rail_engage_step) else float(self.cfg.rail_fast_weight)
+        for items in self._real_unitary_groups.values():
+            w_l, g_l, b_l, bs_l, splits, active = [], [], [], [], [], []
+            for name, n_sl, flip in items:
+                p = self.named_params[name]
+                if p.grad is None:
+                    continue
+                w, g, b = p.data, p.grad, self.muon_buf[name]
+                bs = self.muon_slow_buf[name] if twin else b
+                if n_sl == 0:
+                    w, g, b, bs = w.unsqueeze(0), g.unsqueeze(0), b.unsqueeze(0), bs.unsqueeze(0)
+                if flip:
+                    w, g, b, bs = w.transpose(-2, -1).contiguous(), g.transpose(-2, -1).contiguous(), b.transpose(-2, -1).contiguous(), bs.transpose(-2, -1).contiguous()
+                w_l.append(w)
+                g_l.append(g)
+                b_l.append(b)
+                bs_l.append(bs)
+                splits.append(max(1, n_sl))
+                active.append((name, n_sl, flip))
+            if not active:
                 continue
-            w, g, b = p.data.unsqueeze(0), p.grad.unsqueeze(0), self.muon_buf[name].unsqueeze(0)
-            flip = int(w.size(-2)) < int(w.size(-1))
-            if flip:
-                w, g, b = w.transpose(-2, -1).contiguous(), g.transpose(-2, -1).contiguous(), b.transpose(-2, -1).contiguous()
-            bt = _project_real_tangent_torch(w, (mom * b.float() + one_m * g.float()).to(b.dtype))
-            gt = _project_real_tangent_torch(w, (one_m * g.float() + mom * bt.float()).to(g.dtype))
-            ut = _project_real_tangent_torch(w, _polar_express_real_eager(gt))
-            wn = _polar_retract_real_ns2_torch((w.float() - lr_muon * ut.float()).to(w.dtype), W110_OPT_NS_STEPS)
-            bt = _project_real_tangent_torch(wn, bt)
-            if flip:
-                wn, bt = wn.transpose(-2, -1), bt.transpose(-2, -1)
-            p.data.copy_(wn[0])
-            self.muon_buf[name].copy_(bt[0])
+            w_s, g_s, b_s = torch.cat(w_l, 0), torch.cat(g_l, 0), torch.cat(b_l, 0)
+            if twin:
+                bs_s = torch.cat(bs_l, 0)
+                hp_t = torch.tensor((lr_muon, mom, b_fast, b_slow, w_rail), device=w_s.device, dtype=torch.float32)
+                fn_tr = _real_unitary_twin_rail_step_kernel_compiled if w_s.is_cuda else _real_unitary_twin_rail_step_kernel_eager
+                wn_s, bt_s, bst_s = fn_tr(w_s, g_s, b_s, bs_s, hp_t)
+            else:
+                hp_t = torch.tensor((lr_muon, mom), device=w_s.device, dtype=torch.float32)
+                fn = _real_unitary_step_kernel_compiled if w_s.is_cuda else _real_unitary_step_kernel_eager
+                wn_s, bt_s = fn(w_s, g_s, b_s, hp_t)
+                bst_s = bt_s
+            off = 0
+            for (name, n_sl, flip), k_sz in zip(active, splits):
+                wo, bo, bso = wn_s[off : off + k_sz], bt_s[off : off + k_sz], bst_s[off : off + k_sz]
+                if flip:
+                    wo, bo, bso = wo.transpose(-2, -1), bo.transpose(-2, -1), bso.transpose(-2, -1)
+                self.named_params[name].data.copy_(wo[0] if n_sl == 0 else wo)
+                self.muon_buf[name].copy_(bo[0] if n_sl == 0 else bo)
+                if twin:
+                    self.muon_slow_buf[name].copy_(bso[0] if n_sl == 0 else bso)
+                off += k_sz
 
-        for name in self._real_muon:
-            p = self.named_params[name]
-            if p.grad is None:
+        for items in self._real_muon_groups.values():
+            g_l, splits, active = [], [], []
+            for name, n_sl, flip in items:
+                p = self.named_params[name]
+                if p.grad is None:
+                    continue
+                if twin:
+                    bf = (b_fast * self.muon_buf[name].float() + (1.0 - b_fast) * p.grad.float()).to(self.muon_buf[name].dtype)
+                    bs = (b_slow * self.muon_slow_buf[name].float() + (1.0 - b_slow) * p.grad.float()).to(self.muon_slow_buf[name].dtype)
+                    self.muon_buf[name].copy_(bf)
+                    self.muon_slow_buf[name].copy_(bs)
+                    b_blend = w_rail * bf.float() + (1.0 - w_rail) * bs.float()
+                    gn = (one_m * p.grad.float() + mom * b_blend).to(p.dtype)
+                else:
+                    b = (mom * self.muon_buf[name].float() + one_m * p.grad.float()).to(self.muon_buf[name].dtype)
+                    self.muon_buf[name].copy_(b)
+                    gn = (one_m * p.grad.float() + mom * b.float()).to(p.dtype)
+                if n_sl == 0:
+                    gn = gn.unsqueeze(0)
+                if flip:
+                    gn = gn.transpose(-2, -1).contiguous()
+                g_l.append(gn)
+                splits.append(max(1, n_sl))
+                active.append((name, n_sl, flip))
+            if not active:
                 continue
-            b = (mom * self.muon_buf[name].float() + one_m * p.grad.float()).to(p.dtype)
-            self.muon_buf[name].copy_(b)
-            m_o, n_o = int(p.size(-2)), int(p.size(-1))
-            gn_3d = (one_m * p.grad.float() + mom * b.float()).to(p.dtype).reshape(-1, m_o, n_o)
-            u_3d = (
-                _polar_express_real_eager(gn_3d.transpose(-2, -1).contiguous()).transpose(-2, -1)
-                if m_o < n_o
-                else _polar_express_real_eager(gn_3d)
-            )
-            u = u_3d.reshape(p.shape)
-            lr_step = lr_muon * math.sqrt(max(1.0, float(m_o) / float(max(1, n_o))))
-            p.data.copy_(_apply_wd_step(p.data, u, lr_step, wd, wd_mode))
+            g_s = torch.cat(g_l, 0)
+            pe_fn = _polar_express_real_compiled if g_s.is_cuda else _polar_express_real_eager
+            u_b = pe_fn(g_s)
+            off = 0
+            for (name, n_sl, flip), k_sz in zip(active, splits):
+                ui = u_b[off : off + k_sz]
+                if flip:
+                    ui = ui.transpose(-2, -1)
+                p = self.named_params[name]
+                m_o, n_o = int(p.size(-2)), int(p.size(-1))
+                lr_step = lr_muon * math.sqrt(max(1.0, float(m_o) / float(max(1, n_o))))
+                gate_t = self.muon_slow_buf[name] if twin else None
+                p.data.copy_(_apply_wd_step(p.data, ui[0] if n_sl == 0 else ui, lr_step, wd, wd_mode, gate_tensor=gate_t))
+                off += k_sz
 
     def _step_adamw_foreach(
         self, step_f: float, lr_mult: float, scales: tuple[float, float, float, float], beta_mult: float
@@ -519,6 +654,7 @@ class Wave110CudaRiemannianOptimizer:
             "head_root": (self.lrs["head_root"] * lr_mult * s_head, head_wd),
             "head_fine": (self.lrs["head_fine"] * lr_mult * s_head, head_wd),
             "povm": (self.lrs["povm"] * lr_mult * s_povm, 0.0),
+            "mudd_gate": (self.lrs["mudd_gate"] * lr_mult * s_scalar, float(self.cfg.muon_wd)),
             "scalar": (self.lrs["scalar"] * lr_mult * s_scalar, 0.0),
             "beta": (self.lrs["beta"] * lr_mult * beta_mult * s_scalar, 0.0),
             "coinc": (self.lrs["coinc"] * lr_mult * s_scalar, 0.0),
@@ -602,6 +738,20 @@ class Wave110CudaAsyncManifoldEma:
             self._future.result()
             self._future = None
 
+    def reset(self, horizon_tokens: int | None = None, update_every_tokens: int | None = None) -> None:
+        """Reset EMA buffers cleanly (used to seed pure Tail Manifold EMA during late cooldown)."""
+        self.flush()
+        self._lin.clear()
+        self._cos.clear()
+        self._sin.clear()
+        self._dtypes.clear()
+        self.pending_tokens = 0
+        self.initialized = False
+        if horizon_tokens is not None:
+            self.horizon_tokens = max(1, int(horizon_tokens))
+        if update_every_tokens is not None:
+            self.update_every_tokens = max(1, int(update_every_tokens))
+
     def _accumulate_host(self, snap: dict[str, Tensor], delta_tokens: int) -> None:
         alpha = 1.0 - math.exp(-float(max(1, delta_tokens)) / float(self.horizon_tokens))
         if not self.initialized:
@@ -655,7 +805,7 @@ class Wave110CudaAsyncManifoldEma:
                 out[ki] = torch.from_numpy(qi).to(self._dtypes[ki])
                 done.add(k)
                 done.add(ki)
-            elif (low.endswith("p_tail") or ".p_tail" in low) and arr.ndim == 2:
+            elif (low.endswith("p_tail") or ".p_tail" in low or "stiefel_up" in low or "real_unitary" in low) and arr.ndim == 2:
                 u, _, vt = np.linalg.svd(arr.astype(np.float32), full_matrices=False)
                 out[k] = torch.from_numpy((u @ vt).astype(np.float32)).to(self._dtypes[k])
                 done.add(k)
