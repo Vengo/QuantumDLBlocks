@@ -94,24 +94,24 @@ def certify_wave123_checkpoint(
     model.eval()
     dev = next(model.parameters()).device
     precomputed_ro = model.readout.prepare_step_weights(model.readout.w_root.dtype, use_ste=False)
-    rep_pack = load_representative_shard0_64k_eval_pack(
-        seq_len=SHARD0_OFFICIAL_BLOCK_LEN_2048,
-        val_shard_path=cfg.val_path,
-        vocab_size=int(model.cfg.readout_cfg.vocab_size),
-    )
-    rep_m = evaluate_rep64k_cuda(model, rep_pack, cfg.batch_size, precomputed_ro)
+    rep_m = evaluate_rep64k_cuda(model, precomputed_ro, cfg.seq_len, cfg.batch_size)
     eff_p4 = p4_cfg if p4_cfg is not None else Wave112P4CarryConfig(eval_mode="baseline")
     if cfg.rep64k_only:
         off_m = None
     elif eff_p4.eval_mode == "baseline":
-        off_m = evaluate_official_10m_cuda(model, cfg.val_path, cfg.max_eval_tokens, cfg.batch_size, cfg.seq_len, precomputed_ro)
+        off_m = evaluate_official_10m_cuda(model, precomputed_ro, cfg)
     else:
         off_m = evaluate_wave123_official_10m_p4_carry(model, cfg.val_path, (cfg.max_eval_tokens, cfg.batch_size, cfg.seq_len), eff_p4, precomputed_ro)
 
     int8_delta = 0.0
     if not cfg.skip_int8_check:
-        x_s = rep_pack[0][:1, :W110_CUDA_EVAL_INT8_SEQ_LEN].to(dev)
-        y_s = rep_pack[1][:1, :W110_CUDA_EVAL_INT8_SEQ_LEN].to(dev)
+        v_eff = max(1, int(model.cfg.readout_cfg.vocab_size))
+        eff_seq = min(int(cfg.seq_len), W110_CUDA_EVAL_INT8_SEQ_LEN)
+        x_p, y_p = load_representative_shard0_64k_eval_pack(
+            seq_len=(eff_seq if SHARD0_OFFICIAL_BLOCK_LEN_2048 % eff_seq == 0 else 512)
+        )
+        x_s = x_p[:1].to(dev).clamp(0, v_eff - 1)
+        y_s = y_p[:1].to(dev).clamp(0, v_eff - 1)
         int8_delta = measure_wave123_cuda_int8_reload_delta(model, x_s, y_s)
 
     vram_gb = float(torch.cuda.max_memory_allocated(dev)) / 1.0e9 if dev.type == "cuda" else 0.0

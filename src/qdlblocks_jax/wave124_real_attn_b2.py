@@ -57,12 +57,15 @@ from qdlblocks_jax.wave103_pallas_quantum_gpt import (
     _quad_kerr_jax,
     _rational_sigmoid_01_jax,
     _rsqrt_jax,
+    _torch_tensor_to_leaf,
+    _unflatten_params,
     _ve_forward_jax,
 )
 from qdlblocks_jax.wave104_sharpening_and_model import _np_polar_real, _resolve_layer_remat_count
 from qdlblocks_jax.wave107_riemannian_stiefel_muon import (
     WAVE107_GLOBAL_GRAD_CLIP_NORM,
     _clip_and_sanitize_grads_jax,
+    _polar_retract_real_np,
 )
 from qdlblocks_jax.wave108_fused_a2s2_and_schedules import wave108_fused_a2s2_loss_jax
 from qdlblocks_jax.wave109_optax_muon import (
@@ -324,9 +327,12 @@ def real_contractive_compact_wy_jax(
     start_m = (doc_c == doc_c[:, :, :1]).astype(work_dt)[:, :, :, None]
     p_rot = jnp.matmul(p_c, jnp.swapaxes(s_in_eff, -1, -2), preferred_element_type=acc_dt).astype(work_dt)
     p_eff = jnp.where(start_m > 0, p_rot, p_c)
+    triu_d = jnp.triu(jnp.ones((c_sz, c_sz), dtype=jnp.bool_), k=0)[None, None, :, :]
     vp = jnp.matmul(v_c, jnp.swapaxes(p_eff, -1, -2), preferred_element_type=acc_dt)
-    tvp = jnp.matmul(t_mat, jnp.where(same_doc & tril_d, vp, 0.0).astype(work_dt), preferred_element_type=acc_dt).astype(work_dt)
-    y_c = (p_eff.astype(acc_dt) - jnp.matmul(jnp.swapaxes(tvp, -1, -2), v_c, preferred_element_type=acc_dt)).astype(work_dt)
+    vp_causal = jnp.where(same_doc & triu_d, vp, 0.0).astype(work_dt)
+    tvp = jnp.matmul(t_mat, vp_causal, preferred_element_type=acc_dt)
+    tvp_causal = jnp.where(same_doc & triu_d, tvp, 0.0).astype(work_dt)
+    y_c = (p_eff.astype(acc_dt) - jnp.matmul(jnp.swapaxes(tvp_causal, -1, -2), v_c, preferred_element_type=acc_dt)).astype(work_dt)
     y_out = y_c.reshape(bsz, n_heads, t_pad, d_h)
     return y_out[:, :, :seq_t, :]
 
@@ -342,22 +348,7 @@ def prepare_wave124_step_weights(
     d_c, d_ri = int(b109.d_c), 2 * int(b109.d_c)
     work_dt = jnp.bfloat16 if bool(b109.bfloat16_weights) else jnp.float32
     # Reuse Wave 123 hoisting for read_in (incl. bigram_readin), ve_banks, psi0_highway, skips, mtp, and readout.
-    dummy_blk = {
-        "block_lambdas": jnp.array([1.0, 0.0], dtype=jnp.float32),
-        "qkv_proj": {"weight_re": jnp.zeros((3, 1, 1), dtype=work_dt), "weight_im": jnp.zeros((3, 1, 1), dtype=work_dt)},
-        "out_proj": {"weight_re": jnp.zeros((1, 1), dtype=work_dt), "weight_im": jnp.zeros((1, 1), dtype=work_dt)},
-        "attn_gate": {"weight": jnp.zeros((1, 1), dtype=work_dt)},
-        "vac_raw": jnp.zeros((1,), dtype=jnp.float32),
-        "xsa_raw": jnp.zeros((1,), dtype=jnp.float32),
-        "attn_gamma_raw": jnp.zeros((1,), dtype=jnp.float32),
-        "mlp": {
-            "stiefel_up_real": jnp.zeros((1, 2 * d_c), dtype=work_dt),
-            "w_down_real": jnp.zeros((2 * d_c, 1), dtype=work_dt),
-            "kerr_thresh": jnp.zeros((1,), dtype=jnp.float32),
-        },
-    }
-    proxy_p = {**params, "blocks": {k: dummy_blk for k in params["blocks"]}}
-    hoisted = prepare_wave123_step_weights(proxy_p, aux_state, cfg.base, eval_mode=eval_mode)
+    hoisted = prepare_wave123_step_weights({**params, "blocks": {}}, aux_state, cfg.base, eval_mode=eval_mode)
 
     d_mlp = int(cfg.mlp_real_dim)
     f_scale_mlp = math.sqrt(float(d_mlp) / float(max(1, d_ri)))
@@ -585,14 +576,22 @@ def compute_wave124_analytical_flops_per_token(
     d_attn, d_mlp = int(cfg.attn_real_dim), int(cfg.mlp_real_dim)
     old_attn_proj_fwd = float(n_l) * 4.0 * 8.0 * float(d_c * d_c)
     new_attn_proj_fwd = float(n_l) * 4.0 * 2.0 * float(d_ri * d_attn)
+    n_ve_layers = min(n_l, 2 * int(b109.num_ve_banks))
+    ve_proj_fwd = float(n_ve_layers) * 2.0 * float(d_ri * d_attn)
     old_mlp_fwd = float(base["mlp_fwd_flops_per_tok"])
     new_mlp_fwd = float(n_l) * 8.0 * float(d_c * d_mlp)
-    delta_fwd = (new_attn_proj_fwd - old_attn_proj_fwd) + (new_mlp_fwd - old_mlp_fwd)
+    # Attention score+value contraction scales linearly with complex head width (d_c_attn = d_attn/2 vs d_c)
+    win_sched = resolve_wave109_window_schedule(n_l, b109.attn_cfg.window_size, b109.window_pattern)
+    eff_ctx = sum(float(min(int(seq_len), w) if w > 0 else int(seq_len) // 2) for w in win_sched)
+    old_qk_pv_fwd = eff_ctx * 8.0 * float(d_c)
+    new_qk_pv_fwd = eff_ctx * 8.0 * float(d_attn // 2)
+    delta_fwd = (new_attn_proj_fwd - old_attn_proj_fwd) + ve_proj_fwd + (new_mlp_fwd - old_mlp_fwd) + (new_qk_pv_fwd - old_qk_pv_fwd)
     return {
         **base,
         "model_flops_per_tok": max(1.0, float(base["model_flops_per_tok"]) + 3.0 * delta_fwd),
         "executed_flops_per_tok": max(1.0, float(base["executed_flops_per_tok"]) + 3.0 * delta_fwd),
         "attn_proj_fwd_flops_per_tok": new_attn_proj_fwd,
+        "ve_proj_fwd_flops_per_tok": ve_proj_fwd,
         "mlp_fwd_flops_per_tok": new_mlp_fwd,
     }
 
@@ -702,13 +701,31 @@ def make_wave124_jax_train_step(
     return _step
 
 
+def retract_wave124_real_stiefel_ema(params: dict[str, Any]) -> dict[str, Any]:
+    """Project all Wave 124 `real_unitary` EMA leaves (`stiefel_up_real`, `proj_k_real`, `ve_proj_real`) onto Stiefel."""
+    flat = _flatten_params(params)
+    changed = False
+    suffixes = (".mlp.stiefel_up_real", ".compact_wy_real.proj_k_real", ".ve_proj_real")
+    for k, v in list(flat.items()):
+        if k.lower().endswith(suffixes):
+            t_in = _leaf_to_torch_tensor(v)
+            want_bf16 = t_in.dtype == torch.bfloat16
+            arr = t_in.float().numpy()
+            if arr.ndim == 2:
+                q = _polar_retract_real_np(arr) if arr.shape[0] >= arr.shape[1] else _polar_retract_real_np(arr.T).T
+                t_out = torch.from_numpy(np.ascontiguousarray(q, dtype=np.float32))
+                flat[k] = _torch_tensor_to_leaf(t_out.to(torch.bfloat16) if want_bf16 else t_out)
+                changed = True
+    return _unflatten_params(flat) if changed else params
+
+
 def save_wave124_checkpoint_as_torch_pt(
     params: dict[str, Any], cfg: Wave124JaxModelConfig, path: Path | str, aux_state: dict[str, Any] | None = None
 ) -> Path:
     """Atomically save Wave 124 `B2` checkpoint as `.pt`."""
     out_p = Path(path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    p_ret = retract_wave123_real_stiefel_ema(params)
+    p_ret = retract_wave124_real_stiefel_ema(params)
     sd = {k: _leaf_to_torch_tensor(v) for k, v in _flatten_params(p_ret).items()}
     if aux_state is not None:
         for k, v in aux_state.items():
@@ -740,6 +757,7 @@ __all__ = [
     "partition_wave124_jax_params",
     "prepare_wave124_step_weights",
     "real_contractive_compact_wy_jax",
+    "retract_wave124_real_stiefel_ema",
     "save_wave124_checkpoint_as_torch_pt",
     "wave124_forward_features_from_hoisted",
     "wave124_forward_loss_from_hoisted",

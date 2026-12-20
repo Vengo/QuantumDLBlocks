@@ -182,8 +182,9 @@ def _make_isolated_bucket_fns(
                 x = x + float(b109.resid_scale) * _packed_complex_linear_jax(o_ri, blk_w["out_proj"])
             return jnp.mean(x.astype(jnp.float32) ** 2)
 
-        lv, _ = jax.value_and_grad(_loss)(hw, x_in)
-        return lv
+        lv, grads = jax.value_and_grad(_loss)(hw, x_in)
+        g_norm = sum((jnp.sum(g.astype(jnp.float32) ** 2) for g in jax.tree_util.tree_leaves(grads)), jnp.array(0.0, dtype=jnp.float32))
+        return lv, g_norm
 
     @jax.jit
     def _mlp_stack_fb(hw: dict[str, Any], x_in: Any) -> Any:
@@ -204,8 +205,9 @@ def _make_isolated_bucket_fns(
                 x = x + float(b109.resid_scale) * out
             return jnp.mean(x.astype(jnp.float32) ** 2)
 
-        lv, _ = jax.value_and_grad(_loss)(hw, x_in)
-        return lv
+        lv, grads = jax.value_and_grad(_loss)(hw, x_in)
+        g_norm = sum((jnp.sum(g.astype(jnp.float32) ** 2) for g in jax.tree_util.tree_leaves(grads)), jnp.array(0.0, dtype=jnp.float32))
+        return lv, g_norm
 
     @jax.jit
     def _readout_fb(ro_h: dict[str, Any], x_in: Any, tgt: Any) -> Any:
@@ -222,8 +224,9 @@ def _make_isolated_bucket_fns(
             r_dt = (WAVE103_LO_DETUNE_MAX * (lo_r * _rsqrt_jax(1.0 + lo_r * lo_r, False))).reshape(-1)
             return wave108_fused_a2s2_loss_jax(xc.reshape(-1, d_ri), tgt.reshape(-1), r_h, aux_state, (r_sc, r_dt), rc.to_w106_ro_cfg())
 
-        lv, _ = jax.value_and_grad(_loss)(ro_h, x_in)
-        return lv
+        lv, grads = jax.value_and_grad(_loss)(ro_h, x_in)
+        g_norm = sum((jnp.sum(g.astype(jnp.float32) ** 2) for g in jax.tree_util.tree_leaves(grads)), jnp.array(0.0, dtype=jnp.float32))
+        return lv, g_norm
 
     @jax.jit
     def _full_scan_fb(p_arg: dict[str, Any], x_m: Any, y_m: Any) -> Any:
@@ -236,8 +239,9 @@ def _make_isolated_bucket_fns(
             tot, _ = jax.lax.scan(_body, jnp.array(0.0, dtype=jnp.float32), (x_m, y_m))
             return tot / jnp.asarray(x_m.shape[0], dtype=jnp.float32)
 
-        lv, _ = jax.value_and_grad(_loss)(p_arg)
-        return lv
+        lv, grads = jax.value_and_grad(_loss)(p_arg)
+        g_norm = sum((jnp.sum(g.astype(jnp.float32) ** 2) for g in jax.tree_util.tree_leaves(grads)), jnp.array(0.0, dtype=jnp.float32))
+        return lv, g_norm
 
     return _attn_stack_fb, _mlp_stack_fb, _readout_fb, _full_scan_fb
 

@@ -544,7 +544,7 @@ def evaluate_wave123_official_10m_p4_carry(
             doc_local = torch.cumsum((xb == int(model.cfg.bos_token_id)).to(torch.int32), dim=1)
             doc_ids = doc_local + carry["doc_offset"]
             prev_doc_eff = carry["prev_doc_last"] if p4_cfg.use_kv_carry else (doc_ids[:, :1] - 1)
-            prev_c = (carry["readin_last"], carry["prev_tok_last"], carry["prev_doc_last"]) if p4_cfg.use_kv_carry else None
+            prev_c = (carry["prev_readin_last"], carry["prev_tok_last"], carry["prev_doc_last"]) if p4_cfg.use_kv_carry else None
             x_pre = model._readin_pre_norm(xb, doc_ids, False, prev_carry=prev_c)
             x0 = complex_rms_norm_torch(x_pre)
             ves = [model._ve_forward(model.ve_banks[str(i)], xb, use_ste=False) for i in range(len(model.ve_banks))]
@@ -575,7 +575,7 @@ def evaluate_wave123_official_10m_p4_carry(
                 if l_i < n_half:
                     enc_states.append(x)
 
-            carry["readin_last"] = x_pre[:, -1:, :].detach()
+            carry["prev_readin_last"] = x_pre[:, -1:, :].detach()
             carry["prev_tok_last"] = xb[:, -1:].to(torch.int32).detach()
             carry["prev_doc_last"] = doc_ids[:, -1:].detach()
             carry["doc_offset"] = doc_ids[:, -1:].detach()

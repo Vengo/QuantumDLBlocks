@@ -59,4 +59,32 @@ Defined at top of `src/qdlblocks_jax/wave123_quadrature_and_sparse.py` and mirro
 
 ---
 
-## 6. Results & Verdict *(Pending Wave 123 Execution)*
+## 6. Results & Verdict *(Certified 2026-12-18)*
+
+All 4 arms completed cleanly on `tpu_w123_slot1` (`V5E1`, `500.07M` tokens, `8,279` steps, `0` NaN skips, `0.7652` corpus passes, `stream_overlap_detected = False`) in `17h55m`, followed immediately by checkpoint harvest, the 2-minute rematted `A1` stage profiler, TPU shutdown (`0` active sessions), and local RTX 5060 Ti Official `10,485,760`-token FineWeb Shard-0 certification (`carry_kv_wy / continuous`, `training_shards_read = 0`, `INT8_DELTA == 0.00e+00` across all 4 arms).
+
+### Certified Official `10.49M` FineWeb Shard-0 & TPU Throughput Table
+
+| Arm | Config (`8L × 1024`, `500M`, `cd=0.65 linear`) | `Rep64K` (TPU EMA) | `Rep64K` (CUDA) | **Official `10.49M` (`carry_kv_wy`)** | `Δ vs A0` (`Off10M`) | `PPL` | `Top-1` | `tok/s` (`wall`) | `GFLOPs/tok` | `HBM` | `INT8 Δ` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`A2`** | **Real Stiefel MLP `6144r` (iso-FLOP)** | **`3.4253`** | **`3.4288`** | **`3.385343`** | **`-0.039458`** | **`29.53`** | **`37.26%`** | `30,715` (`4.69h`) | `2.466` (`1.00×`) | `4.02 GB` | `0.00e+00` |
+| **`A3`** | **Complex + `Bigram 262K×256 + 8×VE`** | **`3.4439`** | **`3.4471`** | **`3.401515`** | **`-0.023286`** | **`30.01`** | **`37.14%`** | `30,989` (`4.62h`) | `2.485` (`1.01×`) | `5.15 GB` | `0.00e+00` |
+| **`A0`** | Complex control (`3072c`, `4×VE`) | `3.4581` | `3.4616` | `3.424801` | `0.000000` | `30.72` | `36.86%` | `31,483` (`4.52h`) | `2.466` (`1.00×`) | `3.98 GB` | `0.00e+00` |
+| **`A1`** | Real Stiefel MLP `3072r` (iso-param) | `3.4723` | `3.4756` | `3.437239` | `+0.012438` | `31.10` | `36.71%` | **`35,412`** (`4.02h`) | **`1.862`** (`0.76×`) | `3.68 GB` | `0.00e+00` |
+
+### Hypothesis Verdicts
+1. **H1 (`A1` Real-Quadrature Iso-Param Speedup) — CONFIRMED**: Cut model FLOPs by **`-24.5%`** (`2.466 → 1.862 GFLOPs/tok`) and wall-clock by **`-11.2%`** (`35,412 vs 31,483 tok/s`) for only **`+0.0124` nats** on Official `10.49M` (`< +0.015` threshold), winning cleanly on both iso-FLOP and iso-wall-clock.
+2. **H2 (`A2` Real-Quadrature Iso-FLOP Capacity) — STRONGLY CONFIRMED (`2.6×` Target)**: Freeing the `2×2` Cauchy-Riemann symmetry (`O(2 d_c) ⊃ U(d_c)`) at identical model FLOPs delivered **`-0.0395` nats (`-39.5` mnats!)** on Official `10.49M` (`3.385343` vs `3.424801`, PPL `29.53`, Top-1 `37.26%`), at only `-2.44%` throughput (`30,715 tok/s`, matching our Polar Express `2048 × 6144` Gram audit). Its lead widened monotonically (`-23.5 → -25.6 → -27.1 → -33.2` mnats on `Rep64K` → **`-39.5` mnats** on Official `10.49M`).
+3. **H3 (`A3` Zero-FLOP Sparse `BigramPhaseLift 262K×256 + 8×VE`) — CONFIRMED**: Held full margin through cooldown without fading (`-14.2` mnats `Rep64K`, widening to **`-23.3` mnats** on Official `10.49M` continuous carry `3.401515` vs `3.424801`) at `+0.77%` FLOPs, `-1.57%` throughput (`30,989 tok/s`), `5.15 GB` HBM, and **`INT8_DELTA == 0.00e+00`**.
+
+### `A1` Rematted Stage Profiler Findings (`.cache/diagnostics/w123_a1_5bucket_profile.json`)
+- **Optimizer (`Muon Polar Express + Riemannian NS-2 + AdamW`) is NOT the bottleneck**: Exact `B = 32K → 64K` `1/B` step-time delta (`28.921 → 27.476 µs/tok` at `T=1024`; `31.601 → 30.150 µs/tok` at `T=2048`) isolates **`94.9 ms/step`** = **`2.89 µs/tok` (`9.2–10.0%`) at `B=32K`**, **`1.45 µs/tok` (`4.8–5.3%`) at `B=64K`**, and **`0.72 µs/tok` (`~2.5%`) at `B=128K`**.
+- **Top 2 Time Sinks at `T=2048` (`1:1`, `4` WY layers)**: Forward-pass isolation reveals **`1_attn_qkv_o_pallas` (`41.9%`, `3.22 µs/tok`)** and **`4_wy_skips_gates_other` (`32.9%`, `2.53 µs/tok` — jumping from `19.3%` at `T=1024 / 3:1` as WY layers double from `2 → 4`)** together own **`74.8%`** of `T=2048` forward time (`2_mlp_stiefel` = `15.9%`, `3_readout_a2s2` = `9.4%`). *(Note: the initial profiler run discarded `grads` in isolated probes, causing XLA DCE on their backward pass; `scripts/profile_wave123_remat_stages.py` was patched immediately afterward to return `(lv, g_norm)` for future runs.)*
+
+### Artifacts & Wave 124 Go-Forward Decision
+- Checkpoints: `.cache/checkpoints/wave123/w123_{a0,a1,a2,a3}_*_ema_final.pt`
+- Official `10.49M` JSONs: `.cache/diagnostics/wave123_a0_official_p4.json`, `.cache/diagnostics/wave123_a2_a3_a1_official_p4.json`
+- **Wave 124 Decision Rules Applied**:
+  - `A2` beat `A0` by **`-0.0395` nats (`> 0.030` threshold)** → selects **`mlp_real_dim = 6144`** for Wave 124 flagship `B2`!
+  - `A3` beat `A0` by **`-0.0233` nats (held cleanly through cooldown)** → carries **`BigramPhaseLift 262K×256 + 8×VE`** directly into Wave 124 `B2`!
+  - Combining `B2` (`2048→1024` real `QKV/O` + **real** `Compact-WY`, attacking the `74.8%` attention + WY time sink) with `A2` (`6144r` real Stiefel MLP, `-39.5` mnats) and `A3` (`BigramPhaseLift + 8×VE`, `-23.3` mnats) is projected to push `8L × 1024` `< 3.28` Official `10.49M` time from `~11.5h` down into the **`~6.5–7.5h`** range on a single `V5E1`.

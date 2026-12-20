@@ -91,7 +91,6 @@ from qdlblocks_jax.wave123_quadrature_and_sparse import (  # noqa: E402
     WAVE123_DEFAULT_BIGRAM_BUCKETS,
     WAVE123_DEFAULT_BIGRAM_PHASES,
     Wave123JaxModelConfig,
-    retract_wave123_real_stiefel_ema,
 )
 from qdlblocks_jax.wave124_real_attn_b2 import (  # noqa: E402
     WAVE124_DEFAULT_ATTN_COMPLEX_HEADS,
@@ -105,6 +104,7 @@ from qdlblocks_jax.wave124_real_attn_b2 import (  # noqa: E402
     init_wave124_jax_params,
     make_wave124_jax_train_step,
     prepare_wave124_step_weights,
+    retract_wave124_real_stiefel_ema,
     save_wave124_checkpoint_as_torch_pt,
     wave124_forward_loss_from_hoisted,
 )
@@ -375,7 +375,7 @@ def run_wave124_training(args: argparse.Namespace) -> dict[str, Any]:
     fin_win, fin_pat = resolve_wave109_window_stage(1.0, sched_cfg, 256, "3:1")
     fin_c = _build_w124_cfg(args, (False, 2, 2048, fin_win, fin_pat), 0.0)
     ema_off.wait_pending()
-    ema_params = retract_wave123_real_stiefel_ema(ema_off.export_params())
+    ema_params = retract_wave124_real_stiefel_ema(ema_off.export_params())
     ema_off.close()
     ema_ckpt = save_wave124_checkpoint_as_torch_pt(ema_params, fin_c, spec.ckpt_dir / f"{spec.run_key}_ema_final.pt", aux_state)
     raw_final = _eval_rep64k_w124_jax(params, aux_state, fin_c, eval_pack)
