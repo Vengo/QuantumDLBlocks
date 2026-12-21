@@ -89,6 +89,10 @@ OPT26_COMPLETED_CATALOG: tuple[tuple[str, str, int, float, float, float, str], .
     ("sr1b_8l1024_sr1b_mudd_norm_lin65m10_330m", "SR-1b 3090 8Lx1024r (Norm-Preserving MUDD 1xLR, Lin65%m10) 330M", 8, 99.17, 150.69, 330.06, "#a855f7"),
     ("sr2_8l1024_sr2a_cplm_copy_lin65m10_330m", "SR-2a 3090 8Lx1024r (ANVIL2 + Born CPLM Copy Head, Lin65%m10) 330M", 8, 99.08, 150.59, 330.06, "#00f5d4"),
     ("sr2_8l1024_sr2b_sampled_flat_lin65m10_330m", "SR-2b 3090 8Lx1024r (ANVIL2 + Sampled->Full Flat + EOSBestFit) 330M", 8, 119.49, 171.00, 330.06, "#facc15"),
+    ("sr3_8l1024_sr3a_cplm_flat_lin65m10_330m", "SR-3a 3090 8Lx1024r (Stacked CPLM-1H + Sampled->Full Flat) 330M", 8, 119.62, 171.13, 330.06, "#38bdf8"),
+    ("sr3_8l1024_sr3b_cplm2h_flat_lin65m10_330m", "SR-3b 3090 8Lx1024r (Multi-Offset CPLM-2H + Sampled->Full Flat) 330M", 8, 119.75, 171.26, 330.06, "#10b981"),
+    ("sr4_8l1024_sr4a_cplm4h_flat_lin65m10_330m", "SR-4a 3090 8Lx1024r (Multi-Offset CPLM-4H shifts 0..3 + Flat) 330M", 8, 120.02, 171.53, 330.06, "#f472b6"),
+    ("sr4_8l1024_sr4b_sparse_signtrick_lin65m10_330m", "SR-4b 3090 8Lx1024r (SR-3b + 3M Full-Width Zero-State Sparse) 330M", 8, 119.75, 171.26, 330.06, "#f59e0b"),
 )
 
 OPT26_INFLIGHT_CATALOG: tuple[tuple[str, str, str, float, str], ...] = (

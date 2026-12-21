@@ -114,10 +114,15 @@ def _profile_atg_timed_step(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dic
     e_start, e_readin, e_ro_end, e_bwd_end, e_opt_end = ev(), ev(), ev(), ev(), ev()
     attn_ms, wy_ms, mlp_ms = 0.0, 0.0, 0.0
     opt.zero_grad()
+    sp_tbl = getattr(model, "sparse_table", None)
+    if sp_tbl is not None:
+        sp_tbl.clear_pending_grads()
     e_start.record()
 
     doc_ids = torch.cumsum((xb == int(cfg.bos_token_id)).to(torch.int32), dim=1)
     x0 = model._readin_forward(xb, doc_ids, False)
+    if sp_tbl is not None:
+        x0 = x0 + sp_tbl(xb, doc_ids, eval_mode=False)
     dt = x0.dtype
     ves = [model._ve_forward(model.ve_banks[str(i)], xb, False) for i in range(len(model.ve_banks))]
     cos_4d, sin_4d = model._rope_cos_sin(xb.size(1), dev, dt)
@@ -167,6 +172,8 @@ def _profile_atg_timed_step(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dic
     loss.backward()
     e_bwd_end.record()
     opt.step(lr_mult=1.0)
+    if sp_tbl is not None:
+        sp_tbl.apply_pending_step(1.0)
     e_opt_end.record()
     torch.cuda.synchronize(dev)
 

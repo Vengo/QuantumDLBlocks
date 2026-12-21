@@ -137,11 +137,12 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
         super().__init__()
-        if int(n_copy_heads) not in (1, 2):
-            raise ValueError(f"Unsupported n_copy_heads={n_copy_heads}; expected 1 or 2.")
+        if int(n_copy_heads) not in (1, 2, 4):
+            raise ValueError(f"Unsupported n_copy_heads={n_copy_heads}; expected 1, 2, or 4.")
         self.d_real = int(d_real)
         self.n_copy_heads = int(n_copy_heads)
         self.d_copy = int(d_copy)
+        self.head_shifts: tuple[int, ...] = (1,) if self.n_copy_heads == 1 else ((1, 2) if self.n_copy_heads == 2 else (0, 1, 2, 3))
         # Batched 3D `(H, d_copy, d_real)` weights hit `ANVIL2` `real_muon` with exact `64x64` short-side Grams.
         self.q_copy_proj = nn.Parameter(torch.empty((self.n_copy_heads, self.d_copy, self.d_real), dtype=dtype))
         self.k_copy_proj = nn.Parameter(torch.empty((self.n_copy_heads, self.d_copy, self.d_real), dtype=dtype))
@@ -150,6 +151,9 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
         if self.n_copy_heads == 2:
             self.copy_split_proj: nn.Linear | None = nn.Linear(self.d_real, 1, bias=False, dtype=dtype)
             self.copy_split_bias: nn.Parameter | None = nn.Parameter(torch.zeros((), dtype=torch.float32))
+        elif self.n_copy_heads == 4:
+            self.copy_split_proj = nn.Linear(self.d_real, 4, bias=False, dtype=dtype)
+            self.copy_split_bias = nn.Parameter(torch.zeros((4,), dtype=torch.float32))
         else:
             self.copy_split_proj = None
             self.copy_split_bias = None
@@ -188,10 +192,7 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
         q_c = (q_raw * torch.rsqrt((q_raw * q_raw).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)).to(dt).contiguous()
         k_n = (k_raw * torch.rsqrt((k_raw * k_raw).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)).to(dt)
 
-        k_shifted = [_causal_half_shift(k_n[:, 0], doc_ids, shift=1)]
-        if self.n_copy_heads == 2:
-            k_shifted.append(_causal_half_shift(k_n[:, 1], doc_ids, shift=2))
-        k_c = torch.stack(k_shifted, dim=1).contiguous()
+        k_c = torch.stack([_causal_half_shift(k_n[:, h_i], doc_ids, shift=sh) for h_i, sh in enumerate(self.head_shifts)], dim=1).contiguous()
 
         x_g = xc_norm.to(self.copy_gate_proj.weight.dtype)
         g_raw = self.copy_gate_proj(x_g).float().squeeze(-1) + self.copy_gate_bias.float()
@@ -199,14 +200,22 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
         if self.n_copy_heads == 2 and self.copy_split_proj is not None and self.copy_split_bias is not None:
             s_raw = self.copy_split_proj(x_g).float().squeeze(-1) + self.copy_split_bias.float()
             w_h1 = rational_sigmoid_01_torch(s_raw)
-            g_heads = torch.stack((g_tot * w_h1, g_tot * (1.0 - w_h1)), dim=1)
+            w_all = torch.stack((w_h1, 1.0 - w_h1), dim=-1)
+            g_heads = g_tot.unsqueeze(1) * w_all.transpose(1, 2)
+        elif self.n_copy_heads == 4 and self.copy_split_proj is not None and self.copy_split_bias is not None:
+            # Symmetric algebraic simplex gating (0 exp): a_h = rational_sigmoid_01^2 + 1e-6, w_h = a_h / sum(a)
+            s_raw = self.copy_split_proj(x_g).float() + self.copy_split_bias.float().view(1, 1, -1)
+            u_h = rational_sigmoid_01_torch(s_raw)
+            a_h = u_h * u_h + 1.0e-6
+            w_all = a_h / a_h.sum(dim=-1, keepdim=True)
+            g_heads = g_tot.unsqueeze(1) * w_all.transpose(1, 2)
         else:
-            w_h1 = torch.ones_like(g_tot)
+            w_all = torch.ones((bsz, seq_t, 1), device=xc_norm.device, dtype=torch.float32)
             g_heads = g_tot.unsqueeze(1)
         vr = self.copy_vac_raw.float()
         eps_c = SR2_COPY_VAC_EPS + SR2_COPY_VAC_SCALE * ((vr * vr) / (1.0 + vr * vr))
         gam_c = self.copy_gamma_raw.float() * self.copy_gamma_raw.float()
-        return q_c, k_c, g_tot, g_heads, w_h1, gam_c, eps_c
+        return q_c, k_c, g_tot, g_heads, w_all, gam_c, eps_c
 
     def forward_blended_flat_loss(
         self,
@@ -302,7 +311,7 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
         else:
             w_t, povm_w = readout._row_norm(readout.w_vocab[:v_val], z_flat.dtype).t().contiguous(), povm_live
 
-        q_c, k_c, g_tot, g_heads, w_h1, gam_c, eps_c = self._compute_qk_and_gates(xc_norm, doc_ids)
+        q_c, k_c, g_tot, g_heads, w_all, gam_c, eps_c = self._compute_qk_and_gates(xc_norm, doc_ids)
         alpha_h, alpha_mix = self._compute_alpha_weighted_full(q_c, k_c, g_heads, doc_ids, gam_c, eps_c)
         t_idx = torch.arange(seq_t, device=q_c.device)
         valid_pos = (t_idx[None, :] < t_idx[:, None]).unsqueeze(0) & (doc_ids[:, :, None] == doc_ids[:, None, :])
@@ -312,7 +321,8 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
 
         s_3d, d_3d = s_row.view(bsz, seq_t), d_row.view(bsz, seq_t)
         nll_sum, vocab_nll_sum, hit_nll_sum, hit_vocab_nll_sum = 0.0, 0.0, 0.0, 0.0
-        h1_hit_nll_sum, h2_hit_nll_sum = 0.0, 0.0
+        n_h = self.n_copy_heads
+        h_hit_nll_sum = [0.0] * n_h
         hits_top1, hits_top5, hits_top50, hits_top1000, n_valid_tot, n_in_ctx_tot = 0, 0, 0, 0, 0, 0
         bkt_cnt = [0] * 5
         bkt_nll = [0.0] * 5
@@ -355,16 +365,11 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
             hits_top1 += int(((pred == yc) & vc).sum().item())
 
             if collect_ranks:
-                # Counterfactual single-head savings using each head's own gate weight
-                g1_c = g_heads[:, 0, t0:t1].reshape(bsz * tc)
-                pc1_c = p_copy_h[:, 0, t0:t1].reshape(bsz * tc)
-                pm_h1 = torch.maximum((1.0 - g1_c) * pv_t + g1_c * pc1_c, pv_t.new_full((), fl))
-                h1_hit_nll_sum += float(((-torch.log(pm_h1)) * hf).sum().item())
-                if self.n_copy_heads == 2:
-                    g2_c = g_heads[:, 1, t0:t1].reshape(bsz * tc)
-                    pc2_c = p_copy_h[:, 1, t0:t1].reshape(bsz * tc)
-                    pm_h2 = torch.maximum((1.0 - g2_c) * pv_t + g2_c * pc2_c, pv_t.new_full((), fl))
-                    h2_hit_nll_sum += float(((-torch.log(pm_h2)) * hf).sum().item())
+                for hi in range(n_h):
+                    gh_c = g_heads[:, hi, t0:t1].reshape(bsz * tc)
+                    pch_c = p_copy_h[:, hi, t0:t1].reshape(bsz * tc)
+                    pm_hi = torch.maximum((1.0 - gh_c) * pv_t + gh_c * pch_c, pv_t.new_full((), fl))
+                    h_hit_nll_sum[hi] += float(((-torch.log(pm_hi)) * hf).sum().item())
                 ranks = (probs_mix > pm_t.unsqueeze(-1)).sum(dim=-1) + 1
                 hits_top5 += int(((ranks <= 5) & vc).sum().item())
                 hits_top50 += int(((ranks <= 50) & vc).sum().item())
@@ -386,8 +391,7 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
             "vocab_nll_sum": vocab_nll_sum,
             "hit_nll_sum": hit_nll_sum,
             "hit_vocab_nll_sum": hit_vocab_nll_sum,
-            "h1_hit_nll_sum": h1_hit_nll_sum,
-            "h2_hit_nll_sum": h2_hit_nll_sum,
+            "h_hit_nll_sum": h_hit_nll_sum,
             "hits": hits_top1,
             "hits_top5": hits_top5,
             "hits_top50": hits_top50,
@@ -396,11 +400,9 @@ class AtgMultiOffsetBornCopyHead(nn.Module):
             "n_in_ctx": n_in_ctx_tot,
             "g_tot_sum": float((g_tot * v_mask).sum().item()),
             "g_tot_max": float(g_tot.max().item()),
-            "g_h1_sum": float((g_heads[:, 0] * v_mask).sum().item()),
-            "g_h1_max": float(g_heads[:, 0].max().item()),
-            "g_h2_sum": float((g_heads[:, 1] * v_mask).sum().item()) if self.n_copy_heads == 2 else 0.0,
-            "g_h2_max": float(g_heads[:, 1].max().item()) if self.n_copy_heads == 2 else 0.0,
-            "w_h1_sum": float((w_h1 * v_mask).sum().item()),
+            "g_h_sum": [float((g_heads[:, hi] * v_mask).sum().item()) for hi in range(n_h)],
+            "g_h_max": [float(g_heads[:, hi].max().item()) for hi in range(n_h)],
+            "w_h_sum": [float((w_all[..., hi] * v_mask).sum().item()) for hi in range(n_h)],
             "bkt_cnt": bkt_cnt,
             "bkt_nll": bkt_nll,
         }
@@ -472,10 +474,12 @@ def run_pass3_calibration_audit(
     sum_x = torch.zeros((d_ri,), device=dev, dtype=torch.float64)
     n_feat_tok = 0
 
+    n_h = int(model.copy_head.n_copy_heads)
     tot_nll, tot_vnll, tot_hnll, tot_hvnll = 0.0, 0.0, 0.0, 0.0
-    tot_h1_hnll, tot_h2_hnll = 0.0, 0.0
+    tot_h_hnll = [0.0] * n_h
     hits_1, hits_5, hits_50, hits_1000, n_val, n_ctx = 0, 0, 0, 0, 0, 0
-    g_tot_s, g_tot_m, g_h1_s, g_h1_m, g_h2_s, g_h2_m, w_h1_s = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    g_tot_s, g_tot_m = 0.0, 0.0
+    g_h_s, g_h_m, w_h_s = [0.0] * n_h, [0.0] * n_h, [0.0] * n_h
     bkt_cnt = [0] * 5
     bkt_nll = [0.0] * 5
 
@@ -501,8 +505,6 @@ def run_pass3_calibration_audit(
         tot_vnll += d["vocab_nll_sum"]
         tot_hnll += d["hit_nll_sum"]
         tot_hvnll += d["hit_vocab_nll_sum"]
-        tot_h1_hnll += d["h1_hit_nll_sum"]
-        tot_h2_hnll += d["h2_hit_nll_sum"]
         hits_1 += d["hits"]
         hits_5 += d["hits_top5"]
         hits_50 += d["hits_top50"]
@@ -511,11 +513,11 @@ def run_pass3_calibration_audit(
         n_ctx += d["n_in_ctx"]
         g_tot_s += d["g_tot_sum"]
         g_tot_m = max(g_tot_m, d["g_tot_max"])
-        g_h1_s += d["g_h1_sum"]
-        g_h1_m = max(g_h1_m, d["g_h1_max"])
-        g_h2_s += d["g_h2_sum"]
-        g_h2_m = max(g_h2_m, d["g_h2_max"])
-        w_h1_s += d["w_h1_sum"]
+        for hi in range(n_h):
+            tot_h_hnll[hi] += d["h_hit_nll_sum"][hi]
+            g_h_s[hi] += d["g_h_sum"][hi]
+            g_h_m[hi] = max(g_h_m[hi], d["g_h_max"][hi])
+            w_h_s[hi] += d["w_h_sum"][hi]
         for bi in range(5):
             bkt_cnt[bi] += d["bkt_cnt"][bi]
             bkt_nll[bi] += d["bkt_nll"][bi]
@@ -544,28 +546,27 @@ def run_pass3_calibration_audit(
     top5_p = 100.0 * hits_5 / nv
     top50_p = 100.0 * hits_50 / nv
     top1000_p = 100.0 * hits_1000 / nv
-    n_h = int(model.copy_head.n_copy_heads)
     copy_diag: dict[str, Any] = {
         "n_copy_heads": n_h,
+        "head_shifts": list(model.copy_head.head_shifts),
         "mean_g_tot": round(g_tot_s / nv, 5),
         "max_g_tot": round(g_tot_m, 5),
-        "mean_g_h1": round(g_h1_s / nv, 5),
-        "max_g_h1": round(g_h1_m, 5),
         "in_ctx_pct": round(100.0 * n_ctx / nv, 3),
         "vocab_only_ce": round(tot_vnll / nv, 6),
         "blended_ce": round(ce_tot, 6),
         "overall_copy_delta": round((tot_nll - tot_vnll) / nv, 6),
         "copy_hit_nll_savings": round((tot_hvnll - tot_hnll) / nc, 6),
-        "h1_only_hit_savings": round((tot_hvnll - tot_h1_hnll) / nc, 6),
         "copy_gate_bias": round(float(model.copy_head.copy_gate_bias.item()), 5),
     }
-    if n_h == 2:
-        copy_diag["mean_g_h2"] = round(g_h2_s / nv, 5)
-        copy_diag["max_g_h2"] = round(g_h2_m, 5)
-        copy_diag["mean_w_h1"] = round(w_h1_s / nv, 5)
-        copy_diag["h2_only_hit_savings"] = round((tot_hvnll - tot_h2_hnll) / nc, 6)
-        if model.copy_head.copy_split_bias is not None:
-            copy_diag["copy_split_bias"] = round(float(model.copy_head.copy_split_bias.item()), 5)
+    for hi in range(n_h):
+        k_num = hi + 1
+        copy_diag[f"mean_g_h{k_num}"] = round(g_h_s[hi] / nv, 5)
+        copy_diag[f"max_g_h{k_num}"] = round(g_h_m[hi], 5)
+        copy_diag[f"mean_w_h{k_num}"] = round(w_h_s[hi] / nv, 5)
+        copy_diag[f"h{k_num}_only_hit_savings"] = round((tot_hvnll - tot_h_hnll[hi]) / nc, 6)
+    if model.copy_head.copy_split_bias is not None:
+        sb = model.copy_head.copy_split_bias.detach().float().cpu()
+        copy_diag["copy_split_bias"] = round(float(sb.item()), 5) if sb.ndim == 0 else [round(float(v), 5) for v in sb.tolist()]
 
     return {
         "n_valid_tokens": int(n_val),

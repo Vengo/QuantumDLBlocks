@@ -66,6 +66,7 @@ from qdlblocks.layers.atg_pass3_modules import (  # noqa: E402
     compute_group_grad_norms,
     run_pass3_calibration_audit,
 )
+from qdlblocks.layers.atg_pass4_sparse import SR4_SPARSE_NUM_ROWS_4M  # noqa: E402
 from qdlblocks.layers.atg_speedrun_blocks import measure_mudd_rms_ratios  # noqa: E402
 from qdlblocks.models.atg_real_hilbert_gpt import (  # noqa: E402
     ATG_DEFAULT_D_ATTN,
@@ -118,8 +119,8 @@ ATG_SR_MIN_LR_MULT: float = 0.10
 ATG_BRAMP_TO_32K_FRAC: float = 0.20
 ATG_BRAMP_TO_64K_FRAC: float = 0.45
 ATG_STEADY_SKIP_STEPS: int = 8
-ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat")
-ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat")
+ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick")
+ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick")
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,7 @@ class AtgSweepRunConfig:
     n_heads: int = 0
     mlp_d_hid: int = 0
     tail_ema_start_frac: float = 0.0
+    sparse_num_rows: int = SR4_SPARSE_NUM_ROWS_4M
 
 
 def _build_atg_model_cfg(rcfg: AtgSweepRunConfig) -> AtgRealHilbertConfig:
@@ -170,6 +172,7 @@ def _build_atg_model_cfg(rcfg: AtgSweepRunConfig) -> AtgRealHilbertConfig:
         rope_base=float(rcfg.rope_base),
         vac_scale_override=float(rcfg.vac_scale_override),
         grad_checkpoint_blocks=bool(rcfg.grad_ckpt),
+        sparse_num_rows=int(rcfg.sparse_num_rows),
         readout_cfg=ro_cfg,
     )
 
@@ -426,16 +429,23 @@ def _measure_qk_grad_norms(model: AtgRealHilbertGPT, opt: Wave110CudaRiemannianO
         cp_h = getattr(model, "copy_head", None)
         if cp_h is not None:
             if cp_h.copy_gate_bias.grad is not None:
-                row_s["copy_gate_bias_grad"] = round(float(cp_h.copy_gate_bias.grad.abs().item()), 6)
+                row_s["copy_gate_bias_grad"] = round(float(cp_h.copy_gate_bias.grad.float().norm().item()), 6)
             cs_b = getattr(cp_h, "copy_split_bias", None)
             if cs_b is not None and cs_b.grad is not None:
-                row_s["copy_split_bias_grad"] = round(float(cs_b.grad.abs().item()), 6)
+                row_s["copy_split_bias_grad"] = round(float(cs_b.grad.float().norm().item()), 6)
             q_p = cp_h.q_copy_proj.weight if hasattr(cp_h.q_copy_proj, "weight") else cp_h.q_copy_proj
             k_p = cp_h.k_copy_proj.weight if hasattr(cp_h.k_copy_proj, "weight") else cp_h.k_copy_proj
             if q_p.grad is not None:
                 row_s["copy_q_grad_norm"] = round(float(q_p.grad.float().norm().item()), 6)
             if k_p.grad is not None:
                 row_s["copy_k_grad_norm"] = round(float(k_p.grad.float().norm().item()), 6)
+        sp_t = getattr(model, "sparse_table", None)
+        if sp_t is not None:
+            if sp_t.in_lambda.grad is not None:
+                row_s["sparse_in_lambda_grad"] = round(float(sp_t.in_lambda.grad.abs().item()), 6)
+            sp_st = sp_t.apply_pending_step(1.0)
+            row_s["sparse_unique_rows"] = int(sp_st["unique_rows"])
+            row_s["sparse_nonzero_upd_frac"] = round(float(sp_st["nonzero_upd_frac"]), 5)
         stats[f"step{step_k}"] = row_s
         opt.step(lr_mult=1.0)
     return stats
@@ -508,6 +518,12 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     stage_prof = profile_atg_one_step_cuda(model, opt, xb, yb, n_warmup=2, n_measure=4) if dev.type == "cuda" else {}
 
     # Compiled steady-state throughput & peak VRAM check
+    sparse_preflight: dict[str, Any] | None = None
+    if getattr(model, "sparse_table", None) is not None:
+        bos_leak = float(model.sparse_table.verify_bos_isolation(int(cfg.bos_token_id)))
+        assert bos_leak == 0.0, f"Sparse <BOS> isolation violation: max_leak={bos_leak}"
+        sparse_preflight = {"bos_max_leak": bos_leak, **model.sparse_table.inspect_stats()}
+
     model.enable_compiled_blocks(dynamic=False)
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
@@ -517,10 +533,14 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             torch.cuda.synchronize(dev)
         t0 = time.perf_counter()
         opt.zero_grad()
+        if getattr(model, "sparse_table", None) is not None:
+            model.sparse_table.clear_pending_grads()
         for _ in range(ga_n):
             loss = model.forward_loss(xb, yb, eval_mode=False)
             (loss / float(ga_n)).backward()
         opt.step(lr_mult=1.0)
+        if getattr(model, "sparse_table", None) is not None:
+            model.sparse_table.apply_pending_step(1.0)
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         dt = time.perf_counter() - t0
@@ -532,6 +552,23 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     gflops = model.compute_analytical_gflops_per_tok(ATG_DEFAULT_MAX_SEQ_LEN)
     mfu_pct = 100.0 * (tok_s * gflops["total_gf"] / 1000.0) / ATG_RTX3090_PEAK_BF16_TF
     peak_gib = float(torch.cuda.max_memory_allocated(dev)) / S3_GIB_DIVISOR if dev.type == "cuda" else 0.0
+    full50k_peak_gib: float | None = None
+    if isinstance(model.readout, AtgSampledFlatHomodyneReadout) and dev.type == "cuda":
+        model.readout.sampled_mode = False
+        for _ in range(2):
+            opt.zero_grad()
+            if getattr(model, "sparse_table", None) is not None:
+                model.sparse_table.clear_pending_grads()
+            loss_f = model.forward_loss(xb, yb, eval_mode=False)
+            loss_f.backward()
+            opt.step(lr_mult=1.0)
+            if getattr(model, "sparse_table", None) is not None:
+                model.sparse_table.apply_pending_step(1.0)
+        torch.cuda.synchronize(dev)
+        full50k_peak_gib = round(float(torch.cuda.max_memory_allocated(dev)) / S3_GIB_DIVISOR, 3)
+        model.readout.sampled_mode = True
+    if sparse_preflight is not None and getattr(model, "sparse_table", None) is not None:
+        sparse_preflight.update(model.sparse_table.inspect_stats())
 
     # Unique gram summary
     gram_summary: dict[str, dict[str, Any]] = {}
@@ -556,6 +593,8 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         "compiled_steady_tok_per_s": round(tok_s, 1),
         "compiled_mfu_pct_vs_71t": round(mfu_pct, 2),
         "peak_vram_gib": round(peak_gib, 3),
+        "full50k_peak_vram_gib": full50k_peak_gib,
+        "sparse_table_preflight": sparse_preflight,
     }
     print(json.dumps(res, indent=2), flush=True)
     return res
@@ -629,12 +668,13 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         train_shards = discover_fineweb_train_shards(max_shards=int(rcfg.num_shards))
         streamer: Any = (
             EOSBestFitMultiShardStreamer(shard_paths=train_shards, max_streams=64)
-            if cfg.arm in ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat")
+            if isinstance(model.readout, AtgSampledFlatHomodyneReadout)
             else BOSAlignedMultiShardStreamer(shard_paths=train_shards, packing_mode="bos_aligned_100pct", max_streams=64)
         )
         model.enable_compiled_blocks(dynamic=False)
         full_ro_switched = False
         grad_ratio_hist: list[dict[str, float]] = []
+        step500_sparse_diag: dict[str, Any] | None = None
 
         target_m = round(float(rcfg.target_tokens) / 1.0e6, 3)
         grid = (10.0, 25.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 330.0, 400.0, 500.0)
@@ -674,6 +714,8 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             t0 = time.perf_counter()
             model.train()
             opt.zero_grad()
+            if model.sparse_table is not None:
+                model.sparse_table.clear_pending_grads()
             loss_acc = 0.0
             w_ga = 1.0 / float(cur_ga)
             for g_i in range(cur_ga):
@@ -685,6 +727,11 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             if gn_grp is not None:
                 grad_ratio_hist.append(gn_grp)
             step_res = opt.step(lr_mult=float(lr_mult))
+            if model.sparse_table is not None:
+                model.sparse_table.apply_pending_step(float(lr_mult))
+                if step_idx == 500:
+                    step500_sparse_diag = model.sparse_table.inspect_stats()
+                    print(f"[{resolved_key}][SPARSE @ STEP 500] {step500_sparse_diag}", flush=True)
             ema.maybe_update(model, step_toks)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
@@ -865,6 +912,8 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             "grad_norm_balance": gn_bal,
             "calibration_audit_raw": cal_audit_raw,
             "calibration_audit_ema": cal_audit_ema,
+            "sparse_table_step500_diag": step500_sparse_diag,
+            "sparse_table_final_diag": model.sparse_table.inspect_stats() if model.sparse_table is not None else None,
         }
         logger.finalize(extra_summary=summary)
         if rcfg.json_out is not None:
@@ -902,6 +951,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--n-heads", type=int, default=0)
     p.add_argument("--mlp-d-hid", type=int, default=0)
     p.add_argument("--tail-ema-start-frac", type=float, default=0.0)
+    p.add_argument("--sparse-num-rows", type=int, default=SR4_SPARSE_NUM_ROWS_4M)
     p.add_argument("--preflight", action="store_true")
     return p.parse_args()
 
@@ -928,6 +978,7 @@ def main() -> None:
         n_heads=int(args.n_heads),
         mlp_d_hid=int(args.mlp_d_hid),
         tail_ema_start_frac=float(args.tail_ema_start_frac),
+        sparse_num_rows=int(args.sparse_num_rows),
     )
     if args.preflight:
         run_preflight(rcfg)
