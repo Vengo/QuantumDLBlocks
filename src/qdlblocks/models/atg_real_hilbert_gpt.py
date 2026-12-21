@@ -134,7 +134,10 @@ from qdlblocks.models.wave112_cuda_quantum_gpt import (
 # ==============================================================================
 # Top-of-File Named Constants (Rule 7 of docs/SCRIPT_BEST_PRACTICES.md)
 # ==============================================================================
-ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick")
+ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse")
+ATG_SPARSE_ARMS: tuple[str, ...] = ("sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse")
+ATG_SAMPLED_FLAT_ARMS: tuple[str, ...] = ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse")
+ATG_MULTI_COPY_HEADS: dict[str, int] = {"sr3a_cplm_flat": 1, "sr3b_cplm2h_flat": 2, "sr4b_sparse_signtrick": 2, "sr4a_cplm4h_flat": 4, "sr5a_cplm4h_sparse": 4, "sr5b_8l768_h3_sparse": 4}
 ATG_D1_HADAMARD_ALPHA_INIT: float = 0.0
 ATG_D2_QV_GATE_BIAS_INIT: float = 2.0
 ATG_F1_BILINEAR_V_GAMMA_INIT: float = 0.0
@@ -233,13 +236,10 @@ class AtgRealHilbertConfig:
     grad_checkpoint_blocks: bool = False
     vac_scale_override: float = 0.0
     sparse_num_rows: int = SR4_SPARSE_NUM_ROWS_4M
+    sampled_switch_tau: float = SR2_SAMPLED_SWITCH_TAU
     readout_cfg: Wave110CudaReadoutConfig = field(
         default_factory=lambda: Wave110CudaReadoutConfig(
-            readout_mode="a2_s2",
-            d_model_ri=2 * ATG_DEFAULT_D_C,
-            vocab_size=W110_CUDA_VALID_VOCAB,
-            vocab_pad=W110_CUDA_VOCAB_PAD,
-            tail_dim=ATG_DEFAULT_D_C,
+            readout_mode="a2_s2", d_model_ri=2 * ATG_DEFAULT_D_C, vocab_size=W110_CUDA_VALID_VOCAB, vocab_pad=W110_CUDA_VOCAB_PAD, tail_dim=ATG_DEFAULT_D_C
         )
     )
 
@@ -602,9 +602,7 @@ class AtgTiedHomodynePlusReadout(nn.Module):
 
     def _compute_ctrl_and_scalars(self, z_flat: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         rc = self.rc
-        beta_eff = compute_capped_beta_eff_torch(
-            self.b_raw, self.d_ri, rc.beta_floor_ratio, rc.beta_slope, rc.beta_max
-        )
+        beta_eff = compute_capped_beta_eff_torch(self.b_raw, self.d_ri, rc.beta_floor_ratio, rc.beta_slope, rc.beta_max)
         zp = z_flat.to(self.vac_proj.weight.dtype)
         vac_amp = self.vac_proj(zp).float()
         s_row = beta_eff * torch.rsqrt(1.0 + (vac_amp * vac_amp).sum(dim=-1))
@@ -612,9 +610,7 @@ class AtgTiedHomodynePlusReadout(nn.Module):
         d_row = W110_CUDA_LO_DETUNE_MAX * (lo_raw * torch.rsqrt(1.0 + lo_raw * lo_raw))
         g_r = self.coinc_raw.float()
         gamma_c = float(rc.coinc_max) * ((g_r * g_r) / (1.0 + g_r * g_r))
-        povm_w = positive_povm_weights_torch(
-            self.povm_theta, torch.ones((self.valid_vocab,), device=z_flat.device, dtype=torch.float32)
-        )
+        povm_w = positive_povm_weights_torch(self.povm_theta, torch.ones((self.valid_vocab,), device=z_flat.device, dtype=torch.float32))
         return s_row, d_row, gamma_c, povm_w
 
     def _build_tied_cs(self, fat_readin: _FatReadIn, work_dt: torch.dtype, use_ste: bool) -> Tensor:
@@ -631,29 +627,16 @@ class AtgTiedHomodynePlusReadout(nn.Module):
     @torch.no_grad()
     def prepare_tied_eval_weights(self, fat_readin: _FatReadIn, work_dt: torch.dtype) -> dict[str, Tensor]:
         w_cs = self._build_tied_cs(fat_readin, work_dt, use_ste=False)
-        povm_w = positive_povm_weights_torch(
-            self.povm_theta, torch.ones((self.valid_vocab,), device=self.povm_theta.device, dtype=torch.float32)
-        )
+        povm_w = positive_povm_weights_torch(self.povm_theta, torch.ones((self.valid_vocab,), device=self.povm_theta.device, dtype=torch.float32))
         return {"w_cs_t": w_cs[: self.valid_vocab].t().contiguous(), "povm_w": povm_w}
 
-    def forward_loss(
-        self,
-        xc_norm: Tensor,
-        targets: Tensor,
-        fat_readin: _FatReadIn,
-        eval_mode: bool = False,
-    ) -> Tensor:
+    def forward_loss(self, xc_norm: Tensor, targets: Tensor, fat_readin: _FatReadIn, eval_mode: bool = False) -> Tensor:
         z_flat = xc_norm.reshape(-1, self.d_ri)
         z_proj = self._project_adjoint(z_flat, fat_readin)
         use_ste = bool(self.rc.enable_int8_ste) and (not bool(eval_mode))
         w_cs = self._build_tied_cs(fat_readin, z_proj.dtype, use_ste=use_ste)
         s_row, d_row, gamma_c, povm_w = self._compute_ctrl_and_scalars(z_flat)
-        meta = _S2FlatCEMeta(
-            slice_tokens=self.slice_tokens,
-            valid_vocab=self.valid_vocab,
-            save_scores_bf16=True,
-            bf16_grad_w_accum=True,
-        )
+        meta = _S2FlatCEMeta(slice_tokens=self.slice_tokens, valid_vocab=self.valid_vocab, save_scores_bf16=True, bf16_grad_w_accum=True)
         sd_flat = torch.stack((s_row, d_row), dim=0)
         return _FastS2FlatCEFn.apply(z_proj, w_cs, sd_flat, gamma_c, povm_w, targets.reshape(-1), meta)
 
@@ -707,7 +690,7 @@ class AtgRealHilbertGPT(nn.Module):
         self.read_in = _ReadInContainer(int(rc.vocab_pad), d_c, dt)
         self.sparse_table: AtgZeroStateSignTrickSparseTable | None = (
             AtgZeroStateSignTrickSparseTable(2 * d_c, num_rows=(4096 if int(rc.vocab_size) < 10_000 else int(cfg.sparse_num_rows)), dtype=dt)
-            if cfg.arm == "sr4b_sparse_signtrick"
+            if cfg.arm in ATG_SPARSE_ARMS
             else None
         )
         self.ve_banks = nn.ModuleDict({str(i): _VEBank(int(rc.vocab_pad), n_ph_ve, d_attn // 2, dt) for i in range(n_ve)})
@@ -716,36 +699,22 @@ class AtgRealHilbertGPT(nn.Module):
         self.su2_skip_t = nn.Parameter(torch.full((n_l // 2, n_h), W110_CUDA_SU2_SKIP_T_INIT, dtype=torch.float32))
         self.su2_skip_p = nn.Parameter(torch.full((n_l // 2, n_h), W110_CUDA_SU2_SKIP_P_INIT, dtype=torch.float32))
         self.mudd_skips: nn.ModuleDict | None = (
-            nn.ModuleDict(
-                {
-                    str(i): AtgMuddSkip(2 * d_c, num_sources=i, dtype=dt, norm_preserve=(cfg.arm == "sr1b_mudd_norm"))
-                    for i in range(1, n_l)
-                }
-            )
+            nn.ModuleDict({str(i): AtgMuddSkip(2 * d_c, num_sources=i, dtype=dt, norm_preserve=(cfg.arm == "sr1b_mudd_norm")) for i in range(1, n_l)})
             if cfg.arm in ("sr1_mudd_anvil2", "sr1b_mudd_norm")
             else None
         )
         self.blocks = nn.ModuleDict(
-            {
-                str(i): AtgRealHilbertBlock(
-                    cfg,
-                    (i in wy_set),
-                    (i < n_ve or (n_l - 1 - i) < n_ve),
-                    is_gdn2=(cfg.arm == "c2_gdn2" and win_sched[i] > 0),
-                )
-                for i in range(n_l)
-            }
+            {str(i): AtgRealHilbertBlock(cfg, (i in wy_set), (i < n_ve or (n_l - 1 - i) < n_ve), is_gdn2=(cfg.arm == "c2_gdn2" and win_sched[i] > 0)) for i in range(n_l)}
         )
         if cfg.arm == "sr2a_cplm_copy":
             self.copy_head: nn.Module | None = AtgBornCopyPointerHead(2 * d_c, dtype=dt)
-        elif cfg.arm in ("sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick"):
-            n_ch = 4 if cfg.arm == "sr4a_cplm4h_flat" else (2 if cfg.arm in ("sr3b_cplm2h_flat", "sr4b_sparse_signtrick") else 1)
-            self.copy_head = AtgMultiOffsetBornCopyHead(2 * d_c, n_copy_heads=n_ch, dtype=dt)
+        elif cfg.arm in ATG_MULTI_COPY_HEADS:
+            self.copy_head = AtgMultiOffsetBornCopyHead(2 * d_c, n_copy_heads=ATG_MULTI_COPY_HEADS[cfg.arm], dtype=dt)
         else:
             self.copy_head = None
         if cfg.arm == "o26_readout":
             self.readout: nn.Module = AtgTiedHomodynePlusReadout(rc, dt)
-        elif cfg.arm in ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick"):
+        elif cfg.arm in ATG_SAMPLED_FLAT_ARMS:
             self.readout = AtgSampledFlatHomodyneReadout(rc, dt)
         else:
             self.readout = Wave110CudaA2S2Readout(rc, dt)
@@ -980,7 +949,8 @@ class AtgRealHilbertGPT(nn.Module):
             d_ph_ri = 2.0 * n_ph
             ro_fwd = 2.0 * float(d_real) * d_ph_ri + 2.0 * float(rc.vocab_pad) * d_ph_ri
         elif isinstance(self.readout, AtgSampledFlatHomodyneReadout):
-            v_eff_avg = SR2_SAMPLED_SWITCH_TAU * float(SR2_SAMPLED_K) + (1.0 - SR2_SAMPLED_SWITCH_TAU) * float(rc.vocab_pad)
+            tau_sw = float(cfg.sampled_switch_tau)
+            v_eff_avg = tau_sw * float(SR2_SAMPLED_K) + (1.0 - tau_sw) * float(rc.vocab_pad)
             ro_fwd = 2.0 * v_eff_avg * float(d_real)
         else:
             v_root = float(int(rc.head_vocab) + int(rc.num_clusters))

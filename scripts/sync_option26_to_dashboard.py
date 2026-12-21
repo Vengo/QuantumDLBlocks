@@ -93,6 +93,8 @@ OPT26_COMPLETED_CATALOG: tuple[tuple[str, str, int, float, float, float, str], .
     ("sr3_8l1024_sr3b_cplm2h_flat_lin65m10_330m", "SR-3b 3090 8Lx1024r (Multi-Offset CPLM-2H + Sampled->Full Flat) 330M", 8, 119.75, 171.26, 330.06, "#10b981"),
     ("sr4_8l1024_sr4a_cplm4h_flat_lin65m10_330m", "SR-4a 3090 8Lx1024r (Multi-Offset CPLM-4H shifts 0..3 + Flat) 330M", 8, 120.02, 171.53, 330.06, "#f472b6"),
     ("sr4_8l1024_sr4b_sparse_signtrick_lin65m10_330m", "SR-4b 3090 8Lx1024r (SR-3b + 3M Full-Width Zero-State Sparse) 330M", 8, 119.75, 171.26, 330.06, "#f59e0b"),
+    ("sr5_8l1024_sr5a_cplm4h_3m_sparse_330m", "SR-5a 3090 8Lx1024r (CPLM-4H shifts 0..3 + 3M Sparse) 330M", 8, 120.02, 171.53, 330.06, "#06b6d4"),
+    ("sr5_8l768_sr5b_h3_cplm4h_6m_sparse_0p225ef", "SR-5b 3090 8Lx768r H3 (mlp1536 + CPLM-4H + 6M Sparse, 0.225EF) 844M", 8, 71.11, 116.18, 843.66, "#22c55e"),
 )
 
 OPT26_INFLIGHT_CATALOG: tuple[tuple[str, str, str, float, str], ...] = (
