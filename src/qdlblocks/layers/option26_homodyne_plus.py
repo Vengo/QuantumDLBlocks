@@ -198,6 +198,125 @@ class _FastS2FlatCEFn(torch.autograd.Function):
         )
 
 
+class _FastS2FlatPerTokCEFn(torch.autograd.Function):
+    """Per-token flat `V_pad = 50,304` `S2` (`u^8`) CE returning `(nll_tok, p_vocab_det)` with fused Triton bwd."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        z_flat: Tensor,
+        w_vocab: Tensor,
+        sd_flat: Tensor,
+        gamma_c: Tensor,
+        povm_w: Tensor,
+        targets_flat: Tensor,
+        meta: _S2FlatCEMeta,
+    ) -> tuple[Tensor, Tensor]:
+        n_tok, v_pad = int(z_flat.size(0)), int(w_vocab.size(0))
+        slice_sz = max(1, int(meta.slice_tokens))
+        dev = z_flat.device
+        orig_w_dt = w_vocab.dtype
+        w_use = w_vocab.to(dtype=z_flat.dtype)
+        w_t = w_use.t()
+        s_f, d_f, g_f, pw_f = sd_flat[0].float(), sd_flat[1].float(), gamma_c.float(), povm_w.float()
+        params = Op26S2FlatParams(valid_vocab=meta.valid_vocab)
+        use_triton = can_use_s2_flat_triton(z_flat)
+
+        z_all = torch.empty((n_tok,), device=dev, dtype=torch.float32)
+        i_all = torch.empty((n_tok,), device=dev, dtype=torch.float32)
+        iu_all = torch.empty((n_tok,), device=dev, dtype=torch.float32)
+        sc_cache = torch.empty((n_tok, v_pad), device=dev, dtype=z_flat.dtype) if meta.save_scores_bf16 else z_flat.new_empty((0,))
+
+        for s0 in range(0, n_tok, slice_sz):
+            s1 = min(n_tok, s0 + slice_sz)
+            sc_s = torch.mm(z_flat[s0:s1], w_t)
+            if meta.save_scores_bf16:
+                sc_cache[s0:s1] = sc_s
+            ctrl_s = (s_f[s0:s1], d_f[s0:s1], g_f)
+            if use_triton:
+                _, _, z_s, i_s, iu_s = triton_s2_u8_ce_fwd(sc_s, pw_f, ctrl_s, targets_flat[s0:s1], params)
+            else:
+                _, _, z_s, i_s, iu_s = fallback_s2_u8_ce_fwd(sc_s, pw_f, ctrl_s, targets_flat[s0:s1], params)
+            z_all[s0:s1], i_all[s0:s1], iu_all[s0:s1] = z_s, i_s, iu_s
+
+        t_l = targets_flat.to(torch.long)
+        valid = (t_l != params.ignore_index) & (t_l >= 0) & (t_l < int(params.valid_vocab))
+        nll_all = torch.where(valid, torch.log(z_all) - torch.log(i_all), z_all.new_zeros(()))
+        p_det = torch.where(
+            valid,
+            torch.maximum(i_all / torch.maximum(z_all, z_all.new_full((), params.safe_div)), z_all.new_full((), 1.0e-30)),
+            z_all.new_ones(()),
+        )
+        ctx.save_for_backward(z_flat, w_use, s_f, d_f, g_f, pw_f, targets_flat, z_all, i_all, iu_all, sc_cache)
+        ctx.meta = meta
+        ctx.orig_w_dtype = orig_w_dt
+        return nll_all, p_det
+
+    @staticmethod
+    def backward(ctx: Any, grad_nll_all: Tensor, _grad_p_det: Tensor | None) -> tuple[Tensor | None, ...]:
+        z_flat, w_use, s_f, d_f, g_f, pw_f, targets_flat, z_all, i_all, iu_all, sc_cache = ctx.saved_tensors
+        meta: _S2FlatCEMeta = ctx.meta
+        n_tok, feat_d = z_flat.shape
+        v_pad = int(w_use.size(0))
+        slice_sz = max(1, int(meta.slice_tokens))
+        need_z, need_w = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1])
+        need_sd = bool(ctx.needs_input_grad[2])
+        need_g, need_pw = bool(ctx.needs_input_grad[3]), bool(ctx.needs_input_grad[4])
+
+        g_all = grad_nll_all.float().contiguous()
+        grad_z = torch.empty_like(z_flat) if need_z else None
+        gw_dt = w_use.dtype if (meta.bf16_grad_w_accum and w_use.dtype == torch.bfloat16) else torch.float32
+        grad_w = torch.zeros((v_pad, feat_d), device=w_use.device, dtype=gw_dt) if need_w else None
+        grad_s = torch.zeros_like(s_f)
+        grad_d = torch.zeros_like(d_f)
+        grad_g = torch.zeros((), device=g_f.device, dtype=torch.float32)
+        grad_pw = torch.zeros_like(pw_f)
+        params = Op26S2FlatParams(valid_vocab=meta.valid_vocab)
+        use_triton = can_use_s2_flat_triton(z_flat)
+        w_t = w_use.t()
+
+        for s0 in range(0, n_tok, slice_sz):
+            s1 = min(n_tok, s0 + slice_sz)
+            z_s = z_flat[s0:s1]
+            sc_s = sc_cache[s0:s1] if meta.save_scores_bf16 else torch.mm(z_s, w_t)
+            ctrl_t = (s_f[s0:s1], d_f[s0:s1], g_f, targets_flat[s0:s1])
+            stats = (z_all[s0:s1], i_all[s0:s1], iu_all[s0:s1], g_all[s0:s1])
+            if use_triton:
+                d_sc_s = triton_s2_u8_ce_bwd(
+                    sc_s, pw_f, ctrl_t, stats,
+                    (grad_s[s0:s1], grad_d[s0:s1], grad_g, grad_pw),
+                    (need_sd, need_sd, need_g, need_pw),
+                    params,
+                )
+            else:
+                d_sc_s, gs_s, gd_s, gg_s, gpw_s = fallback_s2_u8_ce_bwd(sc_s, pw_f, ctrl_t, stats, params)
+                if need_sd:
+                    grad_s[s0:s1], grad_d[s0:s1] = gs_s, gd_s
+                if need_g:
+                    grad_g.add_(gg_s)
+                if need_pw:
+                    grad_pw.add_(gpw_s)
+            if grad_z is not None:
+                grad_z[s0:s1] = torch.mm(d_sc_s.float(), w_use.float()).to(dtype=z_flat.dtype) if z_flat.dtype == torch.float16 else torch.mm(d_sc_s, w_use)
+            if grad_w is not None:
+                if z_flat.dtype == torch.float16:
+                    grad_w.add_(torch.mm(d_sc_s.float().t(), z_s.float()))
+                elif gw_dt == w_use.dtype:
+                    grad_w.addmm_(d_sc_s.t(), z_s)
+                else:
+                    grad_w.add_(torch.mm(d_sc_s.t(), z_s).float())
+
+        return (
+            grad_z,
+            grad_w.to(dtype=ctx.orig_w_dtype) if grad_w is not None else None,
+            torch.stack((grad_s, grad_d), dim=0) if need_sd else None,
+            grad_g if need_g else None,
+            grad_pw if need_pw else None,
+            None,
+            None,
+        )
+
+
 def _s2_flat_slice_eval_eager(
     z_s: Tensor,
     w_t: Tensor,

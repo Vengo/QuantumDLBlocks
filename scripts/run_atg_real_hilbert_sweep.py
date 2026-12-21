@@ -61,6 +61,11 @@ from qdlblocks.layers.atg_pass2_modules import (  # noqa: E402
     AtgSampledFlatHomodyneReadout,
     EOSBestFitMultiShardStreamer,
 )
+from qdlblocks.layers.atg_pass3_modules import (  # noqa: E402
+    AtgMultiOffsetBornCopyHead,
+    compute_group_grad_norms,
+    run_pass3_calibration_audit,
+)
 from qdlblocks.layers.atg_speedrun_blocks import measure_mudd_rms_ratios  # noqa: E402
 from qdlblocks.models.atg_real_hilbert_gpt import (  # noqa: E402
     ATG_DEFAULT_D_ATTN,
@@ -113,8 +118,8 @@ ATG_SR_MIN_LR_MULT: float = 0.10
 ATG_BRAMP_TO_32K_FRAC: float = 0.20
 ATG_BRAMP_TO_64K_FRAC: float = 0.45
 ATG_STEADY_SKIP_STEPS: int = 8
-ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat")
-ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat")
+ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat")
+ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat")
 
 
 @dataclass(frozen=True)
@@ -422,10 +427,15 @@ def _measure_qk_grad_norms(model: AtgRealHilbertGPT, opt: Wave110CudaRiemannianO
         if cp_h is not None:
             if cp_h.copy_gate_bias.grad is not None:
                 row_s["copy_gate_bias_grad"] = round(float(cp_h.copy_gate_bias.grad.abs().item()), 6)
-            if cp_h.q_copy_proj.weight.grad is not None:
-                row_s["copy_q_grad_norm"] = round(float(cp_h.q_copy_proj.weight.grad.float().norm().item()), 6)
-            if cp_h.k_copy_proj.weight.grad is not None:
-                row_s["copy_k_grad_norm"] = round(float(cp_h.k_copy_proj.weight.grad.float().norm().item()), 6)
+            cs_b = getattr(cp_h, "copy_split_bias", None)
+            if cs_b is not None and cs_b.grad is not None:
+                row_s["copy_split_bias_grad"] = round(float(cs_b.grad.abs().item()), 6)
+            q_p = cp_h.q_copy_proj.weight if hasattr(cp_h.q_copy_proj, "weight") else cp_h.q_copy_proj
+            k_p = cp_h.k_copy_proj.weight if hasattr(cp_h.k_copy_proj, "weight") else cp_h.k_copy_proj
+            if q_p.grad is not None:
+                row_s["copy_q_grad_norm"] = round(float(q_p.grad.float().norm().item()), 6)
+            if k_p.grad is not None:
+                row_s["copy_k_grad_norm"] = round(float(k_p.grad.float().norm().item()), 6)
         stats[f"step{step_k}"] = row_s
         opt.step(lr_mult=1.0)
     return stats
@@ -619,11 +629,12 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         train_shards = discover_fineweb_train_shards(max_shards=int(rcfg.num_shards))
         streamer: Any = (
             EOSBestFitMultiShardStreamer(shard_paths=train_shards, max_streams=64)
-            if cfg.arm == "sr2b_sampled_flat"
+            if cfg.arm in ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat")
             else BOSAlignedMultiShardStreamer(shard_paths=train_shards, packing_mode="bos_aligned_100pct", max_streams=64)
         )
         model.enable_compiled_blocks(dynamic=False)
         full_ro_switched = False
+        grad_ratio_hist: list[dict[str, float]] = []
 
         target_m = round(float(rcfg.target_tokens) / 1.0e6, 3)
         grid = (10.0, 25.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 330.0, 400.0, 500.0)
@@ -670,6 +681,9 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                 mb_loss = model.forward_loss(xb_dev[s0:s1], yb_dev[s0:s1], eval_mode=False)
                 (mb_loss * w_ga).backward()
                 loss_acc += float(mb_loss.detach().item()) * w_ga
+            gn_grp = compute_group_grad_norms(model) if (step_idx == 1 or step_idx % 100 == 0) else None
+            if gn_grp is not None:
+                grad_ratio_hist.append(gn_grp)
             step_res = opt.step(lr_mult=float(lr_mult))
             ema.maybe_update(model, step_toks)
             if dev.type == "cuda":
@@ -761,7 +775,16 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                     st_m.update(ratios[f"L{k_m}"])
                 mudd_diag[f"L{k_m}"] = st_m
         copy_diag: dict[str, Any] = {}
-        if model.copy_head is not None:
+        cal_audit_raw: dict[str, Any] | None = None
+        cal_audit_ema: dict[str, Any] | None = None
+        if isinstance(model.copy_head, AtgMultiOffsetBornCopyHead):
+            x_v, y_v = load_representative_shard0_64k_eval_pack(seq_len=seq_len)
+            cal_audit_raw = run_pass3_calibration_audit(model, x_v, y_v, batch_size=eval_bsz, device=dev)
+            cal_audit_ema = _run_with_ema_weights_atg(
+                model, ema, lambda: run_pass3_calibration_audit(model, x_v, y_v, batch_size=eval_bsz, device=dev)
+            )
+            copy_diag = cal_audit_ema["copy_head_diag"]
+        elif model.copy_head is not None:
             model.eval()
             ro_d = model.prepare_eval_readout()
             x_v, y_v = load_representative_shard0_64k_eval_pack(seq_len=seq_len)
@@ -787,6 +810,18 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                 "overall_copy_delta": round((acc_c["nll_sum"] - acc_c["vocab_nll_sum"]) / nv, 6),
                 "copy_hit_nll_savings": round((acc_c["hit_vocab_nll_sum"] - acc_c["hit_nll_sum"]) / ni, 6),
                 "copy_gate_bias": round(float(model.copy_head.copy_gate_bias.item()), 5),
+            }
+        gn_bal: dict[str, float] | None = None
+        if grad_ratio_hist:
+            n_g = float(len(grad_ratio_hist))
+            gn_bal = {
+                "embed_over_backbone_mean": round(sum(r["embed_over_backbone"] for r in grad_ratio_hist) / n_g, 5),
+                "embed_over_backbone_max": round(max(r["embed_over_backbone"] for r in grad_ratio_hist), 5),
+                "embed_over_backbone_last": round(grad_ratio_hist[-1]["embed_over_backbone"], 5),
+                "readout_over_backbone_mean": round(sum(r["readout_over_backbone"] for r in grad_ratio_hist) / n_g, 5),
+                "readout_over_backbone_last": round(grad_ratio_hist[-1]["readout_over_backbone"], 5),
+                "copy_over_backbone_mean": round(sum(r["copy_over_backbone"] for r in grad_ratio_hist) / n_g, 5),
+                "copy_over_backbone_last": round(grad_ratio_hist[-1]["copy_over_backbone"], 5),
             }
         total_ef = round(float(tokens_seen) * float(gflops["total_gf"]) / 1.0e9, 5)
         summary: dict[str, Any] = {
@@ -827,6 +862,9 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             "bilinear_v_gamma_diag": bv_diag if bv_diag else None,
             "mudd_skip_diag": mudd_diag if mudd_diag else None,
             "copy_head_diag": copy_diag if copy_diag else None,
+            "grad_norm_balance": gn_bal,
+            "calibration_audit_raw": cal_audit_raw,
+            "calibration_audit_ema": cal_audit_ema,
         }
         logger.finalize(extra_summary=summary)
         if rcfg.json_out is not None:

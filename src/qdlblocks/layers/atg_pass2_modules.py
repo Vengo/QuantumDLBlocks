@@ -27,6 +27,7 @@ from qdlblocks.benchmarks.architecture_xray_diagnostics import (
 from qdlblocks.layers.option26_homodyne_plus import (
     OP26_HPLUS_SLICE_TOKENS,
     _FastS2FlatCEFn,
+    _FastS2FlatPerTokCEFn,
     _S2FlatCEMeta,
     _s2_flat_slice_eval_compiled,
     _s2_flat_slice_eval_eager,
@@ -506,6 +507,57 @@ def _s2_ht_sampled_slice_eager(
 _s2_ht_sampled_slice_compiled = torch.compile(_s2_ht_sampled_slice_eager, dynamic=False)
 
 
+def _s2_ht_sampled_slice_per_tok_eager(
+    z_s: Tensor,
+    w_sub: Tensor,
+    s_s: Tensor,
+    d_s: Tensor,
+    gamma_c: Tensor,
+    povm_sub: Tensor,
+    ht_mult: Tensor,
+    local_t: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Per-token Horvitz-Thompson `S2` (`u^8`) returning `(nll_tok, p_vocab_det)` (`0` `exp`)."""
+    fl = W110_CUDA_SAFE_DIV_FLOOR
+    r_raw = torch.mm(z_s, w_sub.t()).float()
+    r_eff = r_raw + gamma_c * (r_raw * r_raw * r_raw)
+    u = 1.0 + W110_CUDA_SINGLE_FOCK_SCALE * (s_s.unsqueeze(-1) * r_eff - d_s.unsqueeze(-1))
+    u2_e = u * u + W110_CUDA_HOMODYNE_RAMP_EPS
+    up = torch.where(u >= W110_CUDA_HOMODYNE_NEG_CUTOFF, 0.5 * (u + u2_e * torch.rsqrt(u2_e)), u.new_zeros(()))
+    up_max = up.amax(dim=-1)
+    inv_u = 1.0 / torch.where(up_max > W110_CUDA_HOMODYNE_UP_SWITCH, up_max, up_max.new_ones(()))
+    u_s = up * inv_u.unsqueeze(-1)
+    u2 = u_s * u_s
+    u4 = u2 * u2
+    iu2 = inv_u * inv_u
+    iu4 = iu2 * iu2
+    iu8 = iu4 * iu4
+    w_ht = ht_mult * povm_sub
+    fl_ht_sum = ht_mult.sum() * W110_CUDA_HOMODYNE_FLOOR
+    z_hat = torch.maximum((w_ht.unsqueeze(0) * (u4 * u4)).sum(dim=-1) + fl_ht_sum * iu8, u4.new_full((), fl))
+
+    valid = local_t >= 0
+    safe_l = torch.where(valid, local_t, local_t.new_zeros(()))
+    row_i = torch.arange(z_s.size(0), device=z_s.device, dtype=torch.long)
+    u_y = u[row_i, safe_l]
+    rad_y = torch.sqrt(u_y * u_y + W110_CUDA_HOMODYNE_RAMP_EPS)
+    up_y = torch.maximum(
+        torch.where(u_y >= 0.0, 0.5 * (u_y + rad_y), 0.5 * W110_CUDA_HOMODYNE_RAMP_EPS / torch.maximum(rad_y + u_y.abs(), u_y.new_full((), fl))),
+        u_y.new_full((), fl),
+    )
+    us_y = up_y * inv_u
+    uy2 = us_y * us_y
+    uy4 = uy2 * uy2
+    wp_y = povm_sub[safe_l]
+    i_tgt = torch.maximum(wp_y * (uy4 * uy4) + W110_CUDA_HOMODYNE_FLOOR * iu8, z_hat.new_full((), fl))
+    nll = torch.where(valid, torch.log(z_hat) - torch.log(i_tgt), z_hat.new_zeros(()))
+    p_det = torch.where(valid, torch.maximum(i_tgt / z_hat, z_hat.new_full((), 1.0e-30)), z_hat.new_ones(())).detach()
+    return nll, p_det
+
+
+_s2_ht_sampled_slice_per_tok_compiled = torch.compile(_s2_ht_sampled_slice_per_tok_eager, dynamic=False)
+
+
 class AtgSampledFlatHomodyneReadout(nn.Module):
     """Native PyTorch/Triton Horvitz-Thompson Sampled (`K=4096`) -> Full (`50,304`) `flat_homodyne` Born readout."""
 
@@ -599,6 +651,38 @@ class AtgSampledFlatHomodyneReadout(nn.Module):
         w_norm = self._row_norm(self.w_vocab, z_flat.dtype)
         meta = _S2FlatCEMeta(slice_tokens=self.slice_tokens, valid_vocab=self.valid_vocab, save_scores_bf16=True, bf16_grad_w_accum=True)
         return _FastS2FlatCEFn.apply(z_flat, w_norm, torch.stack((s_row, d_row), dim=0), gamma_c, povm_w, t_flat, meta)
+
+    def forward_per_token_nll_and_prob(
+        self, xc_norm: Tensor, targets: Tensor, eval_mode: bool = False, k_override: int = 0
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return per-token `(nll_vocab, p_vocab_det, valid_tok)` for both sampled (`K=4096`) and full (`50,304`) phases."""
+        z_flat = xc_norm.reshape(-1, self.d_ri)
+        t_flat = targets.reshape(-1).to(torch.long)
+        valid_tok = (t_flat >= 0) & (t_flat < self.valid_vocab)
+        s_row, d_row, gamma_c, povm_w = self._compute_ctrl_and_scalars(z_flat)
+        use_sampled = (not bool(eval_mode)) and (bool(self.sampled_mode) or int(k_override) > 0)
+        if use_sampled:
+            k_sz = int(k_override) if int(k_override) > 0 else self.k_sample
+            n_tok = int(z_flat.size(0))
+            sl_sz = min(n_tok, SR2_SAMPLED_SLICE_TOKENS)
+            can_c = bool(z_flat.is_cuda and z_flat.dtype != torch.float64 and (not torch.compiler.is_compiling()) and torch._C._len_torch_dispatch_stack() == 0)
+            nll_parts: list[Tensor] = []
+            p_parts: list[Tensor] = []
+            for s0 in range(0, n_tok, sl_sz):
+                s1 = min(n_tok, s0 + sl_sz)
+                cand_ids, ht_mult, local_t = self._sample_ht_candidates(t_flat[s0:s1], povm_w, k_sz)
+                w_sub = self._row_norm(self.w_vocab[cand_ids], z_flat.dtype)
+                povm_sub = povm_w[cand_ids]
+                fn = _s2_ht_sampled_slice_per_tok_compiled if (can_c and (s1 - s0) == sl_sz and k_sz == self.k_sample) else _s2_ht_sampled_slice_per_tok_eager
+                ns, ps = fn(z_flat[s0:s1], w_sub, s_row[s0:s1], d_row[s0:s1], gamma_c, povm_sub, ht_mult, local_t)
+                nll_parts.append(ns)
+                p_parts.append(ps)
+            return torch.cat(nll_parts, dim=0), torch.cat(p_parts, dim=0), valid_tok
+
+        w_norm = self._row_norm(self.w_vocab, z_flat.dtype)
+        meta = _S2FlatCEMeta(slice_tokens=self.slice_tokens, valid_vocab=self.valid_vocab, save_scores_bf16=True, bf16_grad_w_accum=True)
+        nll_all, p_det = _FastS2FlatPerTokCEFn.apply(z_flat, w_norm, torch.stack((s_row, d_row), dim=0), gamma_c, povm_w, t_flat, meta)
+        return nll_all, p_det, valid_tok
 
     @torch.no_grad()
     def prepare_eval_weights(self, work_dt: torch.dtype) -> dict[str, Tensor]:

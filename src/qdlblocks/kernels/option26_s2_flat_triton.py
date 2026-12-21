@@ -196,6 +196,7 @@ if HAS_TRITON:
         need_d: tl.constexpr,
         need_gamma: tl.constexpr,
         need_povm: tl.constexpr,
+        per_tok_grad: tl.constexpr,
         block_m: tl.constexpr,
         block_v: tl.constexpr,
     ) -> None:
@@ -210,7 +211,10 @@ if HAS_TRITON:
         mask_2d_pad = mask_m[:, None] & mask_v_pad[None, :]
 
         gamma = tl.load(gamma_ptr).to(tl.float32)
-        g_tok = tl.load(grad_per_tok_ptr).to(tl.float32)
+        if per_tok_grad:
+            g_tok = tl.load(grad_per_tok_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        else:
+            g_tok = tl.load(grad_per_tok_ptr).to(tl.float32)
         s_val = tl.load(s_row_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
         d_val = tl.load(d_row_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
         tgt = tl.load(target_ptr + offs_m, mask=mask_m, other=ignore_index).to(tl.int64)
@@ -348,7 +352,7 @@ def triton_s2_u8_ce_bwd(
         z_sum,
         i_tgt,
         inv_u,
-        grad_per_tok,
+        grad_per_tok.contiguous(),
         d_score,
         d_s_row,
         d_d_row,
@@ -368,6 +372,7 @@ def triton_s2_u8_ce_bwd(
         need_d=bool(need_d),
         need_gamma=bool(need_gamma),
         need_povm=bool(need_povm),
+        per_tok_grad=bool(grad_per_tok.ndim > 0),
         block_m=OP26_S2F_BWD_BLOCK_M,
         block_v=OP26_S2F_BWD_BLOCK_V,
         num_warps=OP26_S2F_NUM_WARPS,
