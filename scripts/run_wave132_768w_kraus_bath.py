@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Wave 132 Autonomous Runner: Iso-`0.225 EF` `10L x 768` (`13.3M x 768` Sparse, `tau=0.85`) + Stiefel Kraus Diffuse Bath.
+"""Wave 132 Autonomous Runner: Iso-`0.225 EF` `10L x 768` (`G1`) vs `8L x 768` (`G2`) + 2-Head Multi-Offset `CPLM`.
 
 When to Use This Script:
 - Run Wave 132 (`EXPERIMENT_PLAN_151.md`) on a single `v6e-1` session:
-  1. **Arm G1 (`w132_g1_768w_iso_ef`, `10L x 768`, `524M` tok, `0.224-0.225 EF`)**:
+  1. **Arm G1 (`w132_g1_10l768_2h_iso_ef`, `10L x 768`, `525M` tok, `0.2250 EF`)**:
      `10L x d_real=768` (`d_c=384`, `n_heads=6`, `768 = 3x256` MXU), `H=4x128r` `B1-poly`, `2304r` (`9x256`) `qt3_mlp`,
      `No-WY`, `ANVIL2`, `x0_only + wd=0.001`, case-canonicalized (`10,795` tok) `13.3M x 768` (`20.43 GB` BF16),
-     `full_vocab_tau = 0.85`, `cd = 0.65 linear`, and single-flag `--cplm-heads {1, 2}` toggle.
-  2. **Arm G2 (`w132_g2_kraus_bath`, `10L x 768`, `524M` tok, `0.227 EF`)**:
-     Exact 1-variable isolation of the Two-Beam Stiefel Kraus Diffuse Readout Bath (`U_diff, V_diff in St(768, r)`,
-     non-normalized `(768/r)^(1/4)` scaling, purity-gated `lambda_diff in [0.05, 0.40]`, `p = 4` algebraic Born)
-     stacked directly on Arm G1.
-- Logs full 5-bucket Target-Rank CE, `Top-5 - Top-1`, hidden $R_{\text{PR}}$, `CPLM` + Kraus Bath telemetry,
-  live `GradNorm(Embed/Sparse) / GradNorm(Backbone)` ratio, and Official `10.49M` `baseline` + `carry_kv` certs.
+     2-head multi-offset `CPLM` (`(2, 64, 768)` batched `Q/K`, `64x64` Grams in `ANVIL2`, `shift=1,2`, hierarchical
+     `g_tot / w_1` algebraic gates), Stratified-HT holding until `full_vocab_tau = 0.85`, `cd = 0.65 linear`.
+  2. **Arm G2 (`w132_g2_8l768_2h_iso_ef`, `8L x 768`, `630M` tok, `0.2250 EF`)**:
+     Exact iso-`0.2250 EF` depth-vs-tokens Pareto arm trading `10L -> 8L` for `+20%` more tokens (`630M` tok,
+     `~1.91x` more sparse bucket updates than `330M`, `9` FineWeb shards = `0.70x` pass, `0` overlap).
+- Logs per-head `mean_g_1`, `mean_g_2`, `max_g_tot`, `copy_hit_nll_savings`, full 5-bucket Target-Rank CE,
+  `Top-5 - Top-1`, hidden $R_{\text{PR}}$, `GradNorm(Embed/Sparse) / GradNorm(Backbone)`, and Official `10.49M`
+  `baseline` + `carry_kv` certs.
 """
 
 from __future__ import annotations
@@ -148,7 +149,9 @@ from scripts.run_wave130_anvil2_and_calib import WAVE130_TAIL_EMA_UPDATE_TOKENS 
 # Top-of-File Named Constants (Rule 7 of docs/SCRIPT_BEST_PRACTICES.md)
 # Synchronized with EXPERIMENT_PLAN_151.md Section 3
 # ==============================================================================
-WAVE132_ARM_TOKENS: int = 524_000_000
+WAVE132_G1_TOKENS: int = 525_000_000
+WAVE132_G2_TOKENS: int = 630_000_000
+WAVE132_ARM_TOKENS: int = WAVE132_G1_TOKENS
 WAVE132_ARM_SHARDS: int = 9
 WAVE132_COOLDOWN_FRAC: float = 0.65
 WAVE132_SPARSE_WD: float = 0.001
@@ -172,12 +175,12 @@ class Wave132ArmPlan:
 
 def resolve_wave132_arm_configs(
     arm_id: str,
-    cplm_heads: int = 1,
+    cplm_heads: int = 2,
     kraus_rank: int = WAVE132_DEFAULT_KRAUS_RANK,
-    target_tokens: int = WAVE132_ARM_TOKENS,
+    target_tokens: int = 0,
     num_shards: int = WAVE132_ARM_SHARDS,
 ) -> tuple[Wave132ArmPlan, Wave130Anvil2Spec, Wave130CalibSpec, Wave132VariantSpec]:
-    """Resolve `(arm_plan, anvil_spec, calib_spec, var_spec)` for `G1` or `G2` (`5` args <= 8)."""
+    """Resolve `(arm_plan, anvil_spec, calib_spec, var_spec)` for `G1` (`10Lx768`) or `G2` (`8Lx768`) (`5` args)."""
     aid = str(arm_id).upper()
     h_cp = int(cplm_heads)
     if h_cp not in WAVE132_VALID_CPLM_HEADS:
@@ -187,11 +190,12 @@ def resolve_wave132_arm_configs(
         sparse_bypass_mode="x0_only", sparse_per_hit_wd=WAVE132_SPARSE_WD,
         born_floor_mult=1.0, sparse_min_mult=0.0, ema_start_tau=WAVE130_TAIL_EMA_START_TAU,
     )
-    sfx = "" if h_cp == 1 else f"_h{h_cp}"
     if aid == "G1":
-        plan = Wave132ArmPlan("G1", f"w132_g1_768w_iso_ef{sfx}", 10, WAVE132_DEFAULT_D_C, int(target_tokens), int(num_shards), False, h_cp)
+        tok_g1 = int(target_tokens) if int(target_tokens) > 0 else WAVE132_G1_TOKENS
+        plan = Wave132ArmPlan("G1", "w132_g1_10l768_2h_iso_ef", 10, WAVE132_DEFAULT_D_C, tok_g1, int(num_shards), False, h_cp)
     elif aid == "G2":
-        plan = Wave132ArmPlan("G2", f"w132_g2_kraus_bath{sfx}", 10, WAVE132_DEFAULT_D_C, int(target_tokens), int(num_shards), True, h_cp)
+        tok_g2 = int(target_tokens) if int(target_tokens) > 0 else WAVE132_G2_TOKENS
+        plan = Wave132ArmPlan("G2", "w132_g2_8l768_2h_iso_ef", 8, WAVE132_DEFAULT_D_C, tok_g2, int(num_shards), False, h_cp)
     else:
         raise ValueError(f"Unsupported arm_id={arm_id!r}; expected {WAVE132_VALID_ARMS}")
     var = Wave132VariantSpec(
@@ -299,8 +303,8 @@ def run_wave132_arm(
     kb_tag = f"Kraus(r={var_spec.kraus_rank})" if var_spec.enable_kraus_bath else "NoKraus"
     intent = ExperimentIntentSpec(
         run_key=ns.run_key, wave_id="W132", plan_id="EXPERIMENT_PLAN_151", task_domain="fineweb_speedrun",
-        hypothesis_intent=f"Wave 132 {plan.arm_id}: 10Lx768 iso-EF ({plan.target_tokens/1e6:.0f}M tok, 13.3Mx768 case={n_case_mapped}) CPLM(H={var_spec.cplm_num_heads}) + {kb_tag} tau={ns.full_vocab_tau}",
-        architecture_summary=f"Wave132[10L,dc=384,768w,NoWY,CPLM(H={var_spec.cplm_num_heads}),{kb_tag}]",
+        hypothesis_intent=f"Wave 132 {plan.arm_id}: {plan.num_layers}Lx768 iso-EF ({plan.target_tokens/1e6:.0f}M tok, 13.3Mx768 case={n_case_mapped}) CPLM(H={var_spec.cplm_num_heads},64x64) tau={ns.full_vocab_tau}",
+        architecture_summary=f"Wave132[{plan.num_layers}L,dc=384,768w,NoWY,CPLM(H={var_spec.cplm_num_heads}),{kb_tag}]",
         hardware_budget=f"{dk} ({peak_tf:.0f} TF)", batch_size=32, seq_len=2048,
         total_steps=max(1, int(ns.target_tokens) // 32_768), target_tokens_M=round(float(ns.target_tokens) / 1.0e6, 3),
         params_M=round(float(p_info["total_params"] + sp_params) / 1.0e6, 2),
@@ -432,9 +436,9 @@ def run_wave132_arm(
 
     autopsy = run_wave132_5bucket_and_kraus_autopsy(ema_params, sparse_table, fin_c, (calib_spec, var_spec), eval_pack, case_lut_np)
     print(
-        f"[W132 Autopsy] {ns.run_key} | CE={autopsy['val_ce_t1']:.4f} (sharp={autopsy['sharp_only_ce']:.4f}, bath={autopsy['kraus_bath_gain_mnats']:+.1f}m, CPLM={autopsy['cplm_ce_gain_mnats']:+.1f}m) "
+        f"[W132 Autopsy] {ns.run_key} | CE={autopsy['val_ce_t1']:.4f} (vocab={autopsy['vocab_only_ce']:.4f}, CPLM={autopsy['cplm_ce_gain_mnats']:+.1f}m) "
         f"| Top1={autopsy['top1_pct']:.2f}% Top5={autopsy['top5_pct']:.2f}% (Top5-Top1={autopsy['top5_minus_top1_pct']:.2f}%) | R_PR={autopsy['hidden_r_pr']:.1f} "
-        f"| lam={autopsy['mean_lambda_diff']:.3f}[{autopsy['min_lambda_diff']:.3f},{autopsy['max_lambda_diff']:.3f}] g_t={autopsy['mean_g_t']:.4f}(h1={autopsy['mean_head1_share']:.2f})",
+        f"| g_1={autopsy['mean_g_1']:.4f} g_2={autopsy['mean_g_2']:.4f} max_g={autopsy['max_g_tot']:.3f} hit_save={autopsy['copy_hit_nll_savings']:+.4f}",
         flush=True,
     )
 
@@ -494,14 +498,14 @@ def run_wave132_arm(
 
 
 def main() -> None:
-    """CLI entrypoint for Wave 132 Arms G1 (10Lx768 iso-EF) & G2 (+ Stiefel Kraus Diffuse Bath)."""
-    ap = argparse.ArgumentParser(description="Wave 132 Iso-EF 10Lx768 + Stiefel Kraus Diffuse Bath TPU Runner")
+    """CLI entrypoint for Wave 132 Arms G1 (`10Lx768` @ `525M`) & G2 (`8Lx768` @ `630M`, iso-`0.2250 EF`)."""
+    ap = argparse.ArgumentParser(description="Wave 132 Iso-0.225EF 10Lx768 vs 8Lx768 + 2-Head Multi-Offset CPLM Runner")
     ap.add_argument("--mode", type=str, default="arms", choices=WAVE132_VALID_MODES)
     ap.add_argument("--arm", type=str, default="G1", choices=WAVE132_VALID_ARMS)
-    ap.add_argument("--cplm-heads", type=int, default=1, choices=WAVE132_VALID_CPLM_HEADS)
+    ap.add_argument("--cplm-heads", type=int, default=2, choices=WAVE132_VALID_CPLM_HEADS)
     ap.add_argument("--kraus-rank", type=int, default=WAVE132_DEFAULT_KRAUS_RANK, choices=WAVE132_VALID_KRAUS_RANKS)
     ap.add_argument("--sparse-rows", type=int, default=WAVE132_DEFAULT_SPARSE_ROWS)
-    ap.add_argument("--target-tokens", type=int, default=WAVE132_ARM_TOKENS)
+    ap.add_argument("--target-tokens", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=WAVE132_ARM_SHARDS)
     ap.add_argument("--full-vocab-tau", type=float, default=WAVE132_DEFAULT_FULL_VOCAB_TAU)
     ap.add_argument("--log-every", type=int, default=200)

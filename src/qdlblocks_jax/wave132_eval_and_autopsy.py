@@ -440,13 +440,17 @@ def _w132_autopsy_scan_chunk(
 
     tn = jax.lax.map(_one_t, inv_grid)
     hf, vf = (valid & hitc).astype(jnp.float32), valid.astype(jnp.float32)
-    # 14 scalar accumulators: [0:nll_v, 1:nll_m_hit, 2:nll_v_hit, 3:n_hit, 4:sum_g, 5:max_g,
-    # 6:sum_pmax, 7:n_tok, 8:sum_h1, 9:nll_sharp, 10:nll_diff, 11:sum_lam, 12:min_lam, 13:max_lam]
+    # 16 scalar accumulators: [0:nll_v, 1:nll_m_hit, 2:nll_v_hit, 3:n_hit, 4:sum_g, 5:max_g,
+    # 6:sum_pmax, 7:n_tok, 8:sum_h1, 9:nll_sharp, 10:nll_diff, 11:sum_lam, 12:min_lam, 13:max_lam,
+    # 14:sum_g1 (shift=1 mass), 15:sum_g2 (shift=2 mass)]
+    g2_c = gc * h1c
+    g1_c = gc - g2_c
     stats = jnp.stack([
         jnp.sum(nll_v * vf), jnp.sum(nll_m * hf), jnp.sum(nll_v * hf), jnp.sum(hf),
         jnp.sum(gc * vf), jnp.max(jnp.where(valid, gc, 0.0)), jnp.sum(p_max * vf), jnp.sum(vf),
         jnp.sum(h1c * vf), jnp.sum(nll_1 * vf), jnp.sum(nll_2 * vf),
         jnp.sum(lc * vf), jnp.min(jnp.where(valid, lc, 1.0)), jnp.max(jnp.where(valid, lc, 0.0)),
+        jnp.sum(g1_c * vf), jnp.sum(g2_c * vf),
     ])
     return tn, bc_v, bn_v, stats
 
@@ -499,10 +503,10 @@ def _w132_autopsy_batch_core(
         tn, bc, bn, st = _w132_autopsy_scan_chunk(xs, hw_i["readout"], inv_grid, ch_meta)
         ns = acc[3]
         ns = ns.at[:5].add(st[:5]).at[5].set(jnp.maximum(ns[5], st[5])).at[6:12].add(st[6:12])
-        ns = ns.at[12].set(jnp.minimum(ns[12], st[12])).at[13].set(jnp.maximum(ns[13], st[13]))
+        ns = ns.at[12].set(jnp.minimum(ns[12], st[12])).at[13].set(jnp.maximum(ns[13], st[13])).at[14:].add(st[14:])
         return (acc[0] + tn, acc[1] + bc, acc[2] + bn, ns), None
 
-    init_st = jnp.zeros((14,), dtype=jnp.float32).at[12].set(1.0)
+    init_st = jnp.zeros((16,), dtype=jnp.float32).at[12].set(1.0)
     init_acc = (jnp.zeros((int(inv_grid.shape[0]),), dtype=jnp.float32), jnp.zeros((5,), dtype=jnp.float32), jnp.zeros((5,), dtype=jnp.float32), init_st)
     out, _ = jax.lax.scan(
         _scan, init_acc,
@@ -546,7 +550,7 @@ def run_wave132_5bucket_and_kraus_autopsy(
     x_np, y_np = np.asarray(val_pack[0], dtype=np.int32), np.asarray(val_pack[1], dtype=np.int32)
     t_tot = np.zeros((len(WAVE130_TEMP_GRID),), dtype=np.float64)
     bc_tot, bn_tot = np.zeros((5,), dtype=np.float64), np.zeros((5,), dtype=np.float64)
-    st_tot = np.zeros((14,), dtype=np.float64)
+    st_tot = np.zeros((16,), dtype=np.float64)
     st_tot[12] = 1.0
     h_tot = np.zeros((d_ri,), dtype=np.float64)
     hh_tot = np.zeros((d_ri, d_ri), dtype=np.float64)
@@ -563,6 +567,7 @@ def run_wave132_5bucket_and_kraus_autopsy(
         st_tot[6:12] += cs_np[6:12]
         st_tot[12] = min(st_tot[12], cs_np[12])
         st_tot[13] = max(st_tot[13], cs_np[13])
+        st_tot[14:] += cs_np[14:]
         h_tot += np.asarray(hs, dtype=np.float64)
         hh_tot += np.asarray(hhs, dtype=np.float64)
         n_h_tok += int(xb.shape[0]) * int(xb.shape[1])
@@ -634,7 +639,11 @@ def run_wave132_5bucket_and_kraus_autopsy(
         "hidden_r_pr": round(r_pr, 3),
         "hidden_r_pr_norm": round(r_pr / float(d_ri), 5),
         "mean_g_t": round(float(st_tot[4] / tok_tot), 5),
+        "mean_g_tot": round(float(st_tot[4] / tok_tot), 5),
         "max_g_t": round(float(st_tot[5]), 5),
+        "max_g_tot": round(float(st_tot[5]), 5),
+        "mean_g_1": round(float(st_tot[14] / tok_tot), 5),
+        "mean_g_2": round(float(st_tot[15] / tok_tot), 5),
         "mean_head1_share": round(float(st_tot[8] / tok_tot), 5),
         "in_ctx_pct": round(100.0 * float(st_tot[3] / tok_tot), 3),
         "copy_hit_nll_savings": round(float((st_tot[2] - st_tot[1]) / n_hits), 5),

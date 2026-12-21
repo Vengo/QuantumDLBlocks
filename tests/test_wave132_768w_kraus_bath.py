@@ -56,7 +56,8 @@ from qdlblocks_jax.wave132_eval_and_autopsy import (
 from scripts.run_wave128_speedrun import _build_w128_cfg
 from scripts.run_wave132_768w_kraus_bath import (
     WAVE132_ARM_SHARDS,
-    WAVE132_ARM_TOKENS,
+    WAVE132_G1_TOKENS,
+    WAVE132_G2_TOKENS,
     _make_w132_ns,
     resolve_wave132_arm_configs,
 )
@@ -73,7 +74,7 @@ def _dummy_args(sparse_rows: int = WAVE132_DEFAULT_SPARSE_ROWS) -> argparse.Name
 
 
 def test_wave132_iso_ef_budget_and_mxu_geometry() -> None:
-    """Verify `10L x 768` MXU alignment, `13.3M x 768` iso-HBM, and exact `0.225 +/- 0.002 EF` target tokens."""
+    """Verify `10Lx768` (`G1`) & `8Lx768` (`G2`) MXU alignment, `13.3Mx768` iso-HBM, and exact `0.2250 EF` tokens."""
     assert (2 * WAVE132_DEFAULT_D_C) == 768 and (768 % 256) == 0
     assert (WAVE132_DEFAULT_MLP_REAL_DIM % 256) == 0
     assert (WAVE132_DEFAULT_D_C % WAVE132_DEFAULT_N_HEADS) == 0
@@ -81,19 +82,21 @@ def test_wave132_iso_ef_budget_and_mxu_geometry() -> None:
     sp_bytes = WAVE132_DEFAULT_SPARSE_ROWS * 768 * 2
     assert sp_bytes <= 10_000_000 * 1024 * 2
 
-    for h_cp in (1, 2):
-        p_g1, _, _, v_g1 = resolve_wave132_arm_configs("G1", cplm_heads=h_cp)
-        p_g2, _, _, v_g2 = resolve_wave132_arm_configs("G2", cplm_heads=h_cp, kraus_rank=WAVE132_DEFAULT_KRAUS_RANK)
-        c_g1 = _build_w128_cfg(_make_w132_ns(p_g1, Path("/tmp/g1.json"), _dummy_args()), (False, 2, 2048, 512, "1:1"), 0.0)
-        c_g2 = _build_w128_cfg(_make_w132_ns(p_g2, Path("/tmp/g2.json"), _dummy_args()), (False, 2, 2048, 512, "1:1"), 0.0)
-        f_g1 = compute_wave132_analytical_flops_per_token(c_g1, v_g1, 2048, 65_536)
-        f_g2 = compute_wave132_analytical_flops_per_token(c_g2, v_g2, 2048, 65_536)
-        ef_g1 = float(f_g1["total_flops_per_tok"]) * float(WAVE132_ARM_TOKENS) / 1.0e18
-        ef_g2 = float(f_g2["total_flops_per_tok"]) * float(WAVE132_ARM_TOKENS) / 1.0e18
-        assert 0.223 <= ef_g1 <= 0.227, f"Arm G1 (H={h_cp}) EF={ef_g1:.4f} outside iso-0.225 window"
-        assert 0.225 <= ef_g2 <= 0.229, f"Arm G2 (H={h_cp}) EF={ef_g2:.4f} outside iso-0.227 window"
-        assert (f_g2["kraus_bath_fb_flops_per_tok"] / f_g1["total_flops_per_tok"]) < 0.015
-        assert WAVE132_ARM_SHARDS * 100_000_000 > WAVE132_ARM_TOKENS
+    p_g1, _, _, v_g1 = resolve_wave132_arm_configs("G1", cplm_heads=2)
+    p_g2, _, _, v_g2 = resolve_wave132_arm_configs("G2", cplm_heads=2)
+    assert p_g1.num_layers == 10 and p_g1.target_tokens == WAVE132_G1_TOKENS
+    assert p_g2.num_layers == 8 and p_g2.target_tokens == WAVE132_G2_TOKENS
+    c_g1 = _build_w128_cfg(_make_w132_ns(p_g1, Path("/tmp/g1.json"), _dummy_args()), (False, 2, 2048, 512, "1:1"), 0.0)
+    c_g2 = _build_w128_cfg(_make_w128_ns := _make_w132_ns(p_g2, Path("/tmp/g2.json"), _dummy_args()), (False, 2, 2048, 512, "1:1"), 0.0)
+    _ = _make_w128_ns
+    f_g1 = compute_wave132_analytical_flops_per_token(c_g1, v_g1, 2048, 65_536)
+    f_g2 = compute_wave132_analytical_flops_per_token(c_g2, v_g2, 2048, 65_536)
+    ef_g1 = float(f_g1["total_flops_per_tok"]) * float(WAVE132_G1_TOKENS) / 1.0e18
+    ef_g2 = float(f_g2["total_flops_per_tok"]) * float(WAVE132_G2_TOKENS) / 1.0e18
+    assert abs(ef_g1 - 0.2250) <= 0.002, f"Arm G1 EF={ef_g1:.4f} outside 0.225 +/- 0.002"
+    assert abs(ef_g2 - 0.2250) <= 0.002, f"Arm G2 EF={ef_g2:.4f} outside 0.225 +/- 0.002"
+    assert abs(ef_g1 - ef_g2) < 0.001, f"Arm G1 ({ef_g1:.4f}) and G2 ({ef_g2:.4f}) not iso-EF"
+    assert WAVE132_ARM_SHARDS * 100_000_000 > WAVE132_G2_TOKENS
 
 
 def test_wave132_kraus_variance_stiefel_partition_and_retract() -> None:
@@ -113,8 +116,9 @@ def test_wave132_kraus_variance_stiefel_partition_and_retract() -> None:
     target_var = 1.0 / float(d_ri)
     assert abs(emp_var - target_var) / target_var < 0.12, f"emp_var={emp_var:.6f} vs 1/d={target_var:.6f}"
 
-    # 2. Tiny model param init, Stiefel orthogonality, partition routing, ANVIL2 train state, & EMA retraction
-    plan, anv, cal, var = resolve_wave132_arm_configs("G2", cplm_heads=2, kraus_rank=32)
+    # 2. Tiny model param init, 3D (2, 64, d_ri) batched CPLM Q/K, Stiefel Kraus orthogonality, & EMA retraction
+    plan, anv, cal, var_base = resolve_wave132_arm_configs("G1", cplm_heads=2)
+    var = replace(var_base, enable_kraus_bath=True, kraus_rank=32)
     ns = _make_w132_ns(plan, Path("/tmp/tiny_g2.json"), _dummy_args(sparse_rows=256))
     ns.num_layers, ns.d_c, ns.n_heads, ns.attn_real_dim, ns.attn_complex_heads, ns.mlp_real_dim = 2, 32, 2, 32, 2, 96
     ns.num_ve_banks = 2
@@ -125,23 +129,25 @@ def test_wave132_kraus_variance_stiefel_partition_and_retract() -> None:
     cfg = _replace_inner_w109(cfg, w109_s)
 
     params = init_wave132_jax_params(cfg, var, seed=42)
-    # Also verify full production width (10L x 768, d_c=384, n_heads=6, mlp=2304, r=64) initializes cleanly
-    p_prod, _, _, v_prod = resolve_wave132_arm_configs("G2", cplm_heads=2, kraus_rank=64)
-    cfg_prod = _build_w128_cfg(_make_w132_ns(p_prod, Path("/tmp/prod_g2.json"), _dummy_args(sparse_rows=256)), (False, 2, 2048, 256, "3:1"), 0.2)
-    b109_p = cfg_prod.base.base.base.base.base.base.base.base
-    rc_p = replace(b109_p.readout_cfg, vocab_size=64, vocab_pad=64, head_vocab=16, num_clusters=4, cluster_cap=16, tail_dim=64)
-    cfg_prod = _replace_inner_w109(cfg_prod, replace(b109_p, readout_cfg=rc_p, bfloat16_weights=False))
-    params_prod = init_wave132_jax_params(cfg_prod, v_prod, seed=132)
-    assert np.asarray(params_prod["readout"]["u_diff"]).shape == (768, 64)
-    assert np.asarray(params_prod["blocks"]["0"]["mlp"]["stiefel_up_real"]).shape == (2304, 768)
-    assert np.asarray(params_prod["blocks"]["0"]["qkv_proj_real"]).shape == (3, 512, 768)
-    assert np.asarray(params_prod["copy_head"]["q_copy_proj"]).shape == (128, 768)
+    # Also verify full production width (10L x 768 & 8L x 768) initializes cleanly with 3D (2, 64, 768) CPLM Q/K!
+    for aid in ("G1", "G2"):
+        p_prod, _, _, v_prod = resolve_wave132_arm_configs(aid, cplm_heads=2)
+        cfg_prod = _build_w128_cfg(_make_w132_ns(p_prod, Path(f"/tmp/prod_{aid}.json"), _dummy_args(sparse_rows=256)), (False, 2, 2048, 256, "3:1"), 0.2)
+        b109_p = cfg_prod.base.base.base.base.base.base.base.base
+        rc_p = replace(b109_p.readout_cfg, vocab_size=64, vocab_pad=64, head_vocab=16, num_clusters=4, cluster_cap=16, tail_dim=64)
+        cfg_prod = _replace_inner_w109(cfg_prod, replace(b109_p, readout_cfg=rc_p, bfloat16_weights=False))
+        params_prod = init_wave132_jax_params(cfg_prod, v_prod, seed=132)
+        assert len(params_prod["blocks"]) == (10 if aid == "G1" else 8)
+        assert np.asarray(params_prod["blocks"]["0"]["mlp"]["stiefel_up_real"]).shape == (2304, 768)
+        assert np.asarray(params_prod["blocks"]["0"]["qkv_proj_real"]).shape == (3, 512, 768)
+        assert np.asarray(params_prod["copy_head"]["q_copy_proj"]).shape == (2, 64, 768)
+        assert np.asarray(params_prod["copy_head"]["k_copy_proj"]).shape == (2, 64, 768)
     u_arr = np.asarray(params["readout"]["u_diff"], dtype=np.float32)
     v_arr = np.asarray(params["readout"]["v_diff"], dtype=np.float32)
     assert u_arr.shape == (64, 32) and v_arr.shape == (64, 32)
     assert float(np.max(np.abs(u_arr.T @ u_arr - np.eye(32)))) < 1.0e-5
     assert float(np.max(np.abs(v_arr.T @ v_arr - np.eye(32)))) < 1.0e-5
-    assert np.asarray(params["copy_head"]["q_copy_proj"]).shape == (2 * var.d_copy, 64)
+    assert np.asarray(params["copy_head"]["q_copy_proj"]).shape == (2, var.d_copy, 64)
     assert "copy_head_mix_proj" in params["copy_head"]
 
     buckets = partition_wave132_jax_params(params, cfg)
@@ -294,8 +300,8 @@ def test_wave132_jax_end_to_end_when_jax_available() -> None:
     import jax
     import jax.numpy as jnp
 
-    plan, anv, cal, var = resolve_wave132_arm_configs("G2", cplm_heads=2, kraus_rank=32)
-    ns = _make_w132_ns(plan, Path("/tmp/tiny_jax_g2.json"), _dummy_args(sparse_rows=256))
+    plan, anv, cal, var = resolve_wave132_arm_configs("G1", cplm_heads=2)
+    ns = _make_w132_ns(plan, Path("/tmp/tiny_jax_g1.json"), _dummy_args(sparse_rows=256))
     ns.num_layers, ns.d_c, ns.n_heads, ns.attn_real_dim, ns.attn_complex_heads, ns.mlp_real_dim = 2, 32, 2, 32, 2, 96
     ns.num_ve_banks = 2
     cfg = _build_w128_cfg(ns, (False, 2, 32, 16, "1:1"), 0.2)
@@ -324,5 +330,5 @@ def test_wave132_jax_end_to_end_when_jax_available() -> None:
 
     autopsy = run_wave132_5bucket_and_kraus_autopsy(params, sp_tbl, cfg, (cal, var), (np.asarray(x_m[0]), np.asarray(y_m[0])), None)
     assert abs(sum(v["ce_contrib"] for v in autopsy["rank_buckets_5"].values()) - autopsy["val_ce_t1"]) < 1.0e-3
-    assert WAVE132_KRAUS_LAMBDA_MIN <= autopsy["min_lambda_diff"] <= autopsy["max_lambda_diff"] <= WAVE132_KRAUS_LAMBDA_MAX
-    assert autopsy["u_diff_ortho_err"] < 1.0e-3 and autopsy["v_diff_ortho_err"] < 1.0e-3
+    assert abs((autopsy["mean_g_1"] + autopsy["mean_g_2"]) - autopsy["mean_g_tot"]) < 1.0e-4
+    assert 0.0 <= autopsy["mean_g_1"] <= autopsy["max_g_tot"] <= 1.0

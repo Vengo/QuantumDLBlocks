@@ -141,9 +141,9 @@ WAVE132_KRAUS_UP_SWITCH: float = 1.0e3
 
 @dataclass(frozen=True)
 class Wave132VariantSpec:
-    """Wave 132 `1/2`-head `CPLM` + Stiefel Kraus diffuse bath + Stratified-HT controls (`8` fields <= 8, Rule 2)."""
+    """Wave 132 `2`-head multi-offset `CPLM` (`shift=1,2`) + optional Kraus bath + Stratified-HT controls (`8` fields)."""
 
-    cplm_num_heads: int = 1
+    cplm_num_heads: int = 2
     d_copy: int = WAVE131_COPY_DIM
     enable_kraus_bath: bool = False
     kraus_rank: int = WAVE132_DEFAULT_KRAUS_RANK
@@ -197,9 +197,9 @@ def init_wave132_jax_params(
     d_cp = int(variant_spec.d_copy)
     rng = np.random.default_rng(int(seed) + 1320)
 
-    # Multi-offset CPLM: H_cp semi-orthogonal (d_cp, d_ri) slices stacked as (H_cp * d_cp, d_ri)
-    q_blocks = np.concatenate([_semi_ortho_np(d_cp, d_ri, rng) for _ in range(h_cp)], axis=0)
-    k_blocks = np.concatenate([_semi_ortho_np(d_cp, d_ri, rng) for _ in range(h_cp)], axis=0)
+    # Multi-offset CPLM: 3D (H_cp, d_cp, d_ri) so ANVIL2 forms independent 64x64 Grams per copy head!
+    q_blocks = np.stack([_semi_ortho_np(d_cp, d_ri, rng) for _ in range(h_cp)], axis=0)
+    k_blocks = np.stack([_semi_ortho_np(d_cp, d_ri, rng) for _ in range(h_cp)], axis=0)
     copy_head: dict[str, Any] = {
         "q_copy_proj": _np_to_param(q_blocks, bf16),
         "k_copy_proj": _np_to_param(k_blocks, bf16),
@@ -395,14 +395,17 @@ def compute_wave132_cplm_qk_and_gates_jax(
     - Head 1 (when `h_cp == 2`) uses `shift = 2` (`h_{s-2} -> x_s`, `SR-3b`), blended via zero-`exp` algebraic
       simplex `p_copy = w_mix * p_copy_0 + (1 - w_mix) * p_copy_1`.
     """
-    bsz, seq_t, _ = xc_norm.shape
+    bsz, seq_t, d_ri = xc_norm.shape
     dt = xc_norm.dtype
     exact_r = dt == jnp.float32
-    d_cp = int(copy_w["q_copy_proj"].shape[0]) // int(h_cp)
+    q_w, k_w = copy_w["q_copy_proj"], copy_w["k_copy_proj"]
+    d_cp = int(q_w.shape[-2]) if q_w.ndim == 3 else (int(q_w.shape[0]) // int(h_cp))
     half = d_cp // 2
 
-    q_raw = _jmm(xc_norm.astype(copy_w["q_copy_proj"].dtype), copy_w["q_copy_proj"].T).astype(jnp.float32).reshape(bsz, seq_t, h_cp, d_cp)
-    k_raw = _jmm(xc_norm.astype(copy_w["k_copy_proj"].dtype), copy_w["k_copy_proj"].T).astype(jnp.float32).reshape(bsz, seq_t, h_cp, d_cp)
+    q_w2 = q_w.reshape(int(h_cp) * d_cp, d_ri)
+    k_w2 = k_w.reshape(int(h_cp) * d_cp, d_ri)
+    q_raw = _jmm(xc_norm.astype(q_w2.dtype), q_w2.T).astype(jnp.float32).reshape(bsz, seq_t, h_cp, d_cp)
+    k_raw = _jmm(xc_norm.astype(k_w2.dtype), k_w2.T).astype(jnp.float32).reshape(bsz, seq_t, h_cp, d_cp)
     q_h = (q_raw * _rsqrt_jax(jnp.sum(q_raw * q_raw, axis=-1, keepdims=True) + WAVE103_NORM_EPS, exact_r)).astype(dt)
     k_n = (k_raw * _rsqrt_jax(jnp.sum(k_raw * k_raw, axis=-1, keepdims=True) + WAVE103_NORM_EPS, exact_r)).astype(dt)
 
