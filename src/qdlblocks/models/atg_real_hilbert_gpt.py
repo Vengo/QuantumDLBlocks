@@ -48,6 +48,13 @@ from qdlblocks.kernels.wave110_triton_quartic_born_attn import (
     TritonQuarticBornConfig,
     triton_quartic_born_attn,
 )
+from qdlblocks.layers.atg_pass2_modules import (
+    SR2_COPY_DIM,
+    SR2_SAMPLED_K,
+    SR2_SAMPLED_SWITCH_TAU,
+    AtgBornCopyPointerHead,
+    AtgSampledFlatHomodyneReadout,
+)
 from qdlblocks.layers.atg_real_compact_wy import AtgRealCompactWYModule
 from qdlblocks.layers.atg_speedrun_blocks import (
     ATG_MUDD_HIDDEN_DIM,
@@ -125,7 +132,7 @@ from qdlblocks.models.wave112_cuda_quantum_gpt import (
 # ==============================================================================
 # Top-of-File Named Constants (Rule 7 of docs/SCRIPT_BEST_PRACTICES.md)
 # ==============================================================================
-ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm")
+ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat")
 ATG_D1_HADAMARD_ALPHA_INIT: float = 0.0
 ATG_D2_QV_GATE_BIAS_INIT: float = 2.0
 ATG_F1_BILINEAR_V_GAMMA_INIT: float = 0.0
@@ -244,7 +251,7 @@ class AtgRealHilbertConfig:
     def resolved_vac_scale(self) -> float:
         if float(self.vac_scale_override) > 0.0:
             return float(self.vac_scale_override)
-        if self.arm in ("b1_poly", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm"):
+        if self.arm in ("b1_poly", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat"):
             return ATG_B1_POLY_VAC_SCALE
         if self.arm == "b1_pure":
             return ATG_B1_PURE_VAC_SCALE
@@ -445,7 +452,7 @@ class AtgRealHilbertBlock(nn.Module):
         if window_size == 0 and seq_t > 1:
             k_r = _apply_real_half_key_shift_torch(k_r, doc_ids)
         v_r = v_h.contiguous()
-        sm = "poly_aa" if self.arm in ("b1_poly", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm") else "pure_r2"
+        sm = "poly_aa" if self.arm in ("b1_poly", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat") else "pure_r2"
         if self.use_no_z_rmsnorm and self.vac_vec is not None:
             o_r = triton_real_born_attn_unnorm(
                 q_r,
@@ -692,7 +699,7 @@ class AtgRealHilbertGPT(nn.Module):
         n_ve = int(cfg.num_ve_banks)
         n_ph_ve = min(int(cfg.ve_num_phases), d_attn // 2)
         win_sched = resolve_w110_window_schedule(n_l, cfg.window_size, cfg.window_pattern)
-        wy_set = set() if cfg.arm in ("c2_gdn2", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm") else set(resolve_w110_compact_wy_layers(n_l))
+        wy_set = set() if cfg.arm in ("c2_gdn2", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat") else set(resolve_w110_compact_wy_layers(n_l))
 
         self.read_in = _ReadInContainer(int(rc.vocab_pad), d_c, dt)
         self.ve_banks = nn.ModuleDict({str(i): _VEBank(int(rc.vocab_pad), n_ph_ve, d_attn // 2, dt) for i in range(n_ve)})
@@ -721,9 +728,15 @@ class AtgRealHilbertGPT(nn.Module):
                 for i in range(n_l)
             }
         )
-        self.readout: nn.Module = (
-            AtgTiedHomodynePlusReadout(rc, dt) if cfg.arm == "o26_readout" else Wave110CudaA2S2Readout(rc, dt)
+        self.copy_head: AtgBornCopyPointerHead | None = (
+            AtgBornCopyPointerHead(2 * d_c, dtype=dt) if cfg.arm == "sr2a_cplm_copy" else None
         )
+        if cfg.arm == "o26_readout":
+            self.readout: nn.Module = AtgTiedHomodynePlusReadout(rc, dt)
+        elif cfg.arm == "sr2b_sampled_flat":
+            self.readout = AtgSampledFlatHomodyneReadout(rc, dt)
+        else:
+            self.readout = Wave110CudaA2S2Readout(rc, dt)
         self._compiled_blocks: dict[str, Any] = {}
         self._compiled_mudd: dict[str, Any] = {}
 
@@ -822,15 +835,19 @@ class AtgRealHilbertGPT(nn.Module):
     ) -> Tensor:
         if isinstance(self.readout, AtgTiedHomodynePlusReadout):
             return self.readout.forward_loss(xc_norm, tgt, self.read_in.fat_readin, eval_mode=eval_mode)
+        if isinstance(self.readout, AtgSampledFlatHomodyneReadout):
+            return self.readout.forward_loss(xc_norm, tgt, eval_mode=eval_mode)
         loss_ar, _, _ = self.readout.forward_loss(xc_norm, tgt, eval_mode=eval_mode, precomputed_ro=precomputed_ro)
         return loss_ar
 
     @torch.no_grad()
     def prepare_eval_readout(self) -> dict[str, Tensor]:
-        """Hoist normalized readout weights once per eval pass (`A2+S2` or tied `2b_r1_homodyne_plus`)."""
+        """Hoist normalized readout weights once per eval pass (`A2+S2`, tied `2b+`, or flat `SR-2b`)."""
         if isinstance(self.readout, AtgTiedHomodynePlusReadout):
             work_dt = self.read_in.fat_readin.lift_proj.weight_re.dtype
             return self.readout.prepare_tied_eval_weights(self.read_in.fat_readin, work_dt)
+        if isinstance(self.readout, AtgSampledFlatHomodyneReadout):
+            return self.readout.prepare_eval_weights(self.readout.w_vocab.dtype)
         return self.readout.prepare_step_weights(self.readout.w_root.dtype, use_ste=False)
 
     @torch.no_grad()
@@ -840,12 +857,17 @@ class AtgRealHilbertGPT(nn.Module):
         yb: Tensor,
         precomputed_ro: dict[str, Tensor] | None = None,
     ) -> tuple[float, int, int]:
-        """Evaluate one `(B, T)` batch on tied `2b_r1_homodyne_plus`, returning `(nll_sum, top1_hits, n_valid)`."""
-        if not isinstance(self.readout, AtgTiedHomodynePlusReadout):
-            raise RuntimeError("eval_batch_ce_and_top1 is for AtgTiedHomodynePlusReadout; use eval_wave110_cuda for A2+S2.")
-        h_ri, _ = self.forward_features(xb, eval_mode=True)
+        """Evaluate one `(B, T)` batch for flat readouts or `SR-2a` copy-pointer head."""
+        h_ri, doc_ids = self.forward_features(xb, eval_mode=True)
         hf = h_ri.float()
         xc_norm = (hf * torch.rsqrt((hf * hf).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)).to(h_ri.dtype)
+        if self.copy_head is not None:
+            d = self.copy_head.evaluate_batch_blended(self.readout, xc_norm, xb, yb, doc_ids, precomputed_ro)
+            return float(d["nll_sum"]), int(d["hits"]), int(d["n_valid"])
+        if isinstance(self.readout, AtgSampledFlatHomodyneReadout):
+            return self.readout.evaluate_chunked_nll_and_top1(xc_norm, yb, precomputed_ro)
+        if not isinstance(self.readout, AtgTiedHomodynePlusReadout):
+            raise RuntimeError("eval_batch_ce_and_top1 is for flat/copy readouts; use eval_wave110_cuda for A2+S2.")
         return self.readout.evaluate_chunked_nll_and_top1(xc_norm, yb, self.read_in.fat_readin, precomputed_ro)
 
     def forward_loss(
@@ -856,11 +878,17 @@ class AtgRealHilbertGPT(nn.Module):
         return_aux: bool = False,
         precomputed_ro: dict[str, Tensor] | None = None,
     ) -> Tensor | tuple[Tensor, Tensor]:
+        idx_t = tokens.unsqueeze(0) if tokens.ndim == 1 else tokens
         tgt = targets.unsqueeze(0) if targets.ndim == 1 else targets
-        h_ri, _ = self.forward_features(tokens, eval_mode=eval_mode)
+        h_ri, doc_ids = self.forward_features(idx_t, eval_mode=eval_mode)
         hf = h_ri.float()
         xc_norm = (hf * torch.rsqrt((hf * hf).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)).to(h_ri.dtype)
-        loss_ar = self._forward_readout_loss(xc_norm, tgt, eval_mode=eval_mode, precomputed_ro=precomputed_ro)
+        if self.copy_head is not None:
+            loss_ar = self.copy_head.forward_blended_loss(
+                self.readout, xc_norm, idx_t.to(torch.long), tgt, doc_ids, eval_mode=eval_mode, precomputed_ro=precomputed_ro
+            )
+        else:
+            loss_ar = self._forward_readout_loss(xc_norm, tgt, eval_mode=eval_mode, precomputed_ro=precomputed_ro)
         return (loss_ar, xc_norm.detach()) if return_aux else loss_ar
 
     def count_params_breakdown(self) -> dict[str, int]:
@@ -920,20 +948,26 @@ class AtgRealHilbertGPT(nn.Module):
             per_pair = (6.0 * float(d_attn)) if cfg.arm == "b2" else (4.0 * float(d_attn))
             attn_fwd += eff_ctx * per_pair
 
-        n_wy = 0 if cfg.arm in ("c2_gdn2", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm") else len(resolve_w110_compact_wy_layers(n_l))
+        n_wy = 0 if cfg.arm in ("c2_gdn2", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat") else len(resolve_w110_compact_wy_layers(n_l))
         # Complex proj_k (4*2*d_c^2 = 8*d_c^2) + chunk-32 Householder (~4*32*d_c)
         wy_fwd = float(n_wy) * (8.0 * float(cfg.d_c * cfg.d_c) + 256.0 * float(cfg.d_c))
         if cfg.arm in ("sr1_mudd_anvil2", "sr1b_mudd_norm"):
             wy_fwd += float(max(0, n_l - 1)) * (2.0 * float(d_real) * float(ATG_MUDD_HIDDEN_DIM))
+        if cfg.arm == "sr2a_cplm_copy":
+            # q_copy + k_copy (4*d_real*d_copy) + causal QK^T (seq_len * d_copy)
+            attn_fwd += 4.0 * float(d_real) * float(SR2_COPY_DIM) + float(seq_len) * float(SR2_COPY_DIM)
         # Read-in lift (n_ph_in->d_c) + num_ve_banks*VE lifts (n_ph_ve->d_attn/2)
         n_ph_in = float(min(512, int(cfg.d_c)))
         n_ph_ve = float(min(int(cfg.ve_num_phases), d_attn // 2))
         lifts_fwd = 8.0 * n_ph_in * float(cfg.d_c) + float(cfg.num_ve_banks) * 8.0 * n_ph_ve * float(d_attn // 2)
-        # Readout FLOPs/tok: flat tied `2b_r1_homodyne_plus` (adjoint lift + V_pad x 2*n_ph) vs `A2+S2`.
+        # Readout FLOPs/tok: tied `2b+`, sampled->full `SR-2b`, or `A2+S2`.
         if cfg.arm == "o26_readout":
             n_ph = float(min(512, int(cfg.d_c)))
             d_ph_ri = 2.0 * n_ph
             ro_fwd = 2.0 * float(d_real) * d_ph_ri + 2.0 * float(rc.vocab_pad) * d_ph_ri
+        elif cfg.arm == "sr2b_sampled_flat":
+            v_eff_avg = SR2_SAMPLED_SWITCH_TAU * float(SR2_SAMPLED_K) + (1.0 - SR2_SAMPLED_SWITCH_TAU) * float(rc.vocab_pad)
+            ro_fwd = 2.0 * v_eff_avg * float(d_real)
         else:
             v_root = float(int(rc.head_vocab) + int(rc.num_clusters))
             ro_fwd = 2.0 * v_root * float(d_real) + 2.0 * float(d_real) * float(rc.tail_dim) + 0.15 * 2.0 * float(rc.cluster_cap) * float(rc.tail_dim)
@@ -1018,23 +1052,15 @@ def init_atg_real_hilbert_model(
         blk.mlp.stiefel_up.copy_(torch.from_numpy(_init_real_ortho_np(blk.mlp.d_hid, blk.mlp.d_real, rng)).to(blk.mlp.stiefel_up.dtype))
         blk.mlp.w_down.zero_()
 
-    # 3. Readout weights: flat tied `2b_r1_homodyne_plus` OR `A2+S2` with zero-data-peek Zipf POVM prior
+    # 3. Readout weights: flat tied `2b+`, sampled->full flat `SR-2b`, OR `A2+S2` with zero-data-peek Zipf POVM prior
     ro = model.readout
     ro.vac_proj.weight.zero_()
     ro.lo_proj.weight.zero_()
     if isinstance(ro, AtgTiedHomodynePlusReadout):
         ro.povm_theta.zero_()
         return model.to(device)
-    w_r = rng.standard_normal(ro.w_root.shape).astype(np.float32)
-    w_r /= np.linalg.norm(w_r, axis=-1, keepdims=True) + 1.0e-8
-    ro.w_root.copy_(torch.from_numpy(w_r).to(ro.w_root.dtype))
-    ro.p_tail.copy_(torch.from_numpy(_init_real_ortho_np(ro.p_tail.size(0), ro.p_tail.size(1), rng)).to(ro.p_tail.dtype))
-    w_f = rng.standard_normal(ro.w_fine.shape).astype(np.float32)
-    w_f /= np.linalg.norm(w_f, axis=-1, keepdims=True) + 1.0e-8
-    ro.w_fine.copy_(torch.from_numpy(w_f).to(ro.w_fine.dtype))
-
     v_valid, v_head, k_cl, c_cap = int(rc.vocab_size), int(rc.head_vocab), int(rc.num_clusters), int(rc.cluster_cap)
-    # Analytic zero-data-peek Zipf POVM prior matching Wave 105-123 A2+S2 initialization.
+    # Analytic zero-data-peek Zipf POVM prior matching Wave 105-130 initialization.
     ranks = np.empty((v_valid,), dtype=np.float32)
     ascii_e, byte_e = min(95, v_valid), min(256, v_valid)
     ranks[:ascii_e] = 40.0
@@ -1049,6 +1075,19 @@ def init_atg_real_hilbert_model(
     p_rel = p_z / max(float(np.mean(p_z)), 1.0e-12)
     s_rel = np.sqrt(np.maximum(p_rel, W110_CUDA_NORM_EPS))
     full_th = (s_rel - (1.0 / s_rel)).astype(np.float32)
+    if isinstance(ro, AtgSampledFlatHomodyneReadout):
+        w_v = rng.standard_normal(ro.w_vocab.shape).astype(np.float32)
+        w_v /= np.linalg.norm(w_v, axis=-1, keepdims=True) + 1.0e-8
+        ro.w_vocab.copy_(torch.from_numpy(w_v).to(ro.w_vocab.dtype))
+        ro.povm_theta.copy_(torch.from_numpy(full_th))
+        return model.to(device)
+    w_r = rng.standard_normal(ro.w_root.shape).astype(np.float32)
+    w_r /= np.linalg.norm(w_r, axis=-1, keepdims=True) + 1.0e-8
+    ro.w_root.copy_(torch.from_numpy(w_r).to(ro.w_root.dtype))
+    ro.p_tail.copy_(torch.from_numpy(_init_real_ortho_np(ro.p_tail.size(0), ro.p_tail.size(1), rng)).to(ro.p_tail.dtype))
+    w_f = rng.standard_normal(ro.w_fine.shape).astype(np.float32)
+    w_f /= np.linalg.norm(w_f, axis=-1, keepdims=True) + 1.0e-8
+    ro.w_fine.copy_(torch.from_numpy(w_f).to(ro.w_fine.dtype))
     th_root = np.zeros((v_head + k_cl,), dtype=np.float32)
     th_root[:v_head] = full_th[:v_head]
     th_root[v_head:] = float(np.mean(full_th[v_head:]))
@@ -1074,6 +1113,8 @@ def init_atg_real_hilbert_model(
     if model.mudd_skips is not None:
         for ms in model.mudd_skips.values():
             ms.reset_mudd_parameters(rng)
+    if model.copy_head is not None:
+        model.copy_head.reset_copy_parameters(rng)
 
     return model.to(device)
 

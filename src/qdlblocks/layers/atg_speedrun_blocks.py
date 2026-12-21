@@ -159,7 +159,10 @@ def _profile_atg_timed_step(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dic
     h_ri = complex_rms_norm_torch(x)
     hf = h_ri.float()
     xc_norm = (hf * torch.rsqrt((hf * hf).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)).to(h_ri.dtype)
-    loss = model._forward_readout_loss(xc_norm, yb, eval_mode=False)
+    if getattr(model, "copy_head", None) is not None:
+        loss = model.copy_head.forward_blended_loss(model.readout, xc_norm, xb, yb, doc_ids, eval_mode=False)
+    else:
+        loss = model._forward_readout_loss(xc_norm, yb, eval_mode=False)
     e_ro_end.record()
     loss.backward()
     e_bwd_end.record()

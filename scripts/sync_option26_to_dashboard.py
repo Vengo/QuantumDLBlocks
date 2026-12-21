@@ -87,6 +87,8 @@ OPT26_COMPLETED_CATALOG: tuple[tuple[str, str, int, float, float, float, str], .
     ("sr1_8l1024_sr1_mudd_anvil2_lin65m10_330m", "SR-1 3090 8Lx1024r (MUDD + ANVIL2 Twin-Rail, Lin65%m10) 330M", 8, 99.17, 150.69, 330.06, "#f43f5e"),
     ("sr1b_8l1024_sr1a_anvil2_lin65m10_330m", "SR-1a 3090 8Lx1024r (ANVIL2 Twin-Rail Alone, Lin65%m10) 330M", 8, 98.94, 150.45, 330.06, "#22c55e"),
     ("sr1b_8l1024_sr1b_mudd_norm_lin65m10_330m", "SR-1b 3090 8Lx1024r (Norm-Preserving MUDD 1xLR, Lin65%m10) 330M", 8, 99.17, 150.69, 330.06, "#a855f7"),
+    ("sr2_8l1024_sr2a_cplm_copy_lin65m10_330m", "SR-2a 3090 8Lx1024r (ANVIL2 + Born CPLM Copy Head, Lin65%m10) 330M", 8, 99.08, 150.59, 330.06, "#00f5d4"),
+    ("sr2_8l1024_sr2b_sampled_flat_lin65m10_330m", "SR-2b 3090 8Lx1024r (ANVIL2 + Sampled->Full Flat + EOSBestFit) 330M", 8, 119.49, 171.00, 330.06, "#facc15"),
 )
 
 OPT26_INFLIGHT_CATALOG: tuple[tuple[str, str, str, float, str], ...] = (

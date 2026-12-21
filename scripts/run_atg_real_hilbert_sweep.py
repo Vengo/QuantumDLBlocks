@@ -56,6 +56,11 @@ from qdlblocks.kernels.atg_real_born_triton import (  # noqa: E402
     triton_real_born_attn,
     triton_real_born_attn_unnorm,
 )
+from qdlblocks.layers.atg_pass2_modules import (  # noqa: E402
+    SR2_SAMPLED_SWITCH_TAU,
+    AtgSampledFlatHomodyneReadout,
+    EOSBestFitMultiShardStreamer,
+)
 from qdlblocks.layers.atg_speedrun_blocks import measure_mudd_rms_ratios  # noqa: E402
 from qdlblocks.models.atg_real_hilbert_gpt import (  # noqa: E402
     ATG_DEFAULT_D_ATTN,
@@ -108,8 +113,8 @@ ATG_SR_MIN_LR_MULT: float = 0.10
 ATG_BRAMP_TO_32K_FRAC: float = 0.20
 ATG_BRAMP_TO_64K_FRAC: float = 0.45
 ATG_STEADY_SKIP_STEPS: int = 8
-ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm")
-ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2")
+ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat")
+ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat")
 
 
 @dataclass(frozen=True)
@@ -230,8 +235,9 @@ def _evaluate_atg_rep64k(
     seq_len: int,
     batch_size: int,
 ) -> dict[str, float]:
-    """Evaluate `Rep64K` (`65,536` tok) cleanly for both `A2+S2` and tied `2b_r1_homodyne_plus`."""
-    if not isinstance(model.readout, AtgTiedHomodynePlusReadout):
+    """Evaluate `Rep64K` (`65,536` tok) cleanly for `A2+S2`, flat readouts, and `SR-2a` copy head."""
+    use_custom = isinstance(model.readout, (AtgTiedHomodynePlusReadout, AtgSampledFlatHomodyneReadout)) or getattr(model, "copy_head", None) is not None
+    if not use_custom:
         return evaluate_rep64k_cuda(model, precomputed_ro, seq_len, batch_size)
     dev = next(model.parameters()).device
     eff_seq = int(seq_len) if (SHARD0_OFFICIAL_BLOCK_LEN_2048 % int(seq_len) == 0) else 1024
@@ -268,8 +274,9 @@ def _evaluate_atg_official_10m(
     precomputed_ro: dict[str, Tensor],
     eval_cfg: CudaEvalConfig,
 ) -> dict[str, float]:
-    """Evaluate Official `10,485,760` Shard-0 tokens cleanly for both `A2+S2` and tied `2b_r1_homodyne_plus`."""
-    if not isinstance(model.readout, AtgTiedHomodynePlusReadout):
+    """Evaluate Official `10,485,760` Shard-0 tokens cleanly for `A2+S2`, flat readouts, and `SR-2a` copy head."""
+    use_custom = isinstance(model.readout, (AtgTiedHomodynePlusReadout, AtgSampledFlatHomodyneReadout)) or getattr(model, "copy_head", None) is not None
+    if not use_custom:
         return evaluate_official_10m_cuda(model, precomputed_ro, eval_cfg)
     dev = next(model.parameters()).device
     v_eff = int(model.cfg.readout_cfg.vocab_size)
@@ -411,6 +418,14 @@ def _measure_qk_grad_norms(model: AtgRealHilbertGPT, opt: Wave110CudaRiemannianO
             m_ns = [float(ms.mudd_gate_base_mu.grad.float().norm().item()) for ms in mudd_skips.values() if ms.mudd_gate_base_mu.grad is not None]
             if m_ns:
                 row_s["mudd_base_mu_grad_mean"] = round(sum(m_ns) / len(m_ns), 6)
+        cp_h = getattr(model, "copy_head", None)
+        if cp_h is not None:
+            if cp_h.copy_gate_bias.grad is not None:
+                row_s["copy_gate_bias_grad"] = round(float(cp_h.copy_gate_bias.grad.abs().item()), 6)
+            if cp_h.q_copy_proj.weight.grad is not None:
+                row_s["copy_q_grad_norm"] = round(float(cp_h.q_copy_proj.weight.grad.float().norm().item()), 6)
+            if cp_h.k_copy_proj.weight.grad is not None:
+                row_s["copy_k_grad_norm"] = round(float(cp_h.k_copy_proj.weight.grad.float().norm().item()), 6)
         stats[f"step{step_k}"] = row_s
         opt.step(lr_mult=1.0)
     return stats
@@ -459,6 +474,25 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
 
     # Guardrail #1: Q/K grad norm audit (fresh model copy via step 1 & step 2)
     qk_grad_stats = _measure_qk_grad_norms(model, opt, xb, yb)
+    ht_parity: dict[str, float] | None = None
+    if isinstance(model.readout, AtgSampledFlatHomodyneReadout):
+        with torch.no_grad():
+            h_s, _ = model.forward_features(xb[:1, :256], eval_mode=True)
+            hf_s = h_s.float()
+            xc_s = (hf_s * torch.rsqrt((hf_s * hf_s).sum(dim=-1, keepdim=True) + 1.0e-6)).to(h_s.dtype)
+            yb_s = yb[:1, :256]
+            model.readout.sampled_mode = False
+            l_full = float(model.readout.forward_loss(xc_s, yb_s, eval_mode=False).item())
+            model.readout.sampled_mode = True
+            l_k_all = float(model.readout.forward_loss(xc_s, yb_s, eval_mode=False, k_override=model.readout.valid_vocab).item())
+            mc_vals = [float(model.readout.forward_loss(xc_s, yb_s, eval_mode=False).item()) for _ in range(16)]
+            ht_parity = {
+                "loss_full_50257": round(l_full, 6),
+                "loss_ht_k_all": round(l_k_all, 6),
+                "k_all_abs_err": round(abs(l_full - l_k_all), 8),
+                "mc16_k4096_mean": round(sum(mc_vals) / len(mc_vals), 6),
+                "mc16_k4096_err": round(abs((sum(mc_vals) / len(mc_vals)) - l_full), 6),
+            }
 
     # 1-step eager/Triton stage-time breakdown (exact event markers per component)
     stage_prof = profile_atg_one_step_cuda(model, opt, xb, yb, n_warmup=2, n_measure=4) if dev.type == "cuda" else {}
@@ -507,6 +541,7 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         "analytical_gflops_per_tok": gflops,
         "short_side_gram_audit": gram_summary,
         "qk_grad_norms": qk_grad_stats,
+        "ht_sampled_vs_full_parity": ht_parity,
         "one_step_stage_breakdown": stage_prof,
         "compiled_steady_tok_per_s": round(tok_s, 1),
         "compiled_mfu_pct_vs_71t": round(mfu_pct, 2),
@@ -582,8 +617,13 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         logger.log_eval(0, {"val_ce": float(s0_rep["ce"]), "val_ppl": float(s0_rep["ppl"]), "top1_acc": float(s0_rep["top1"]), "tokens_M": 0.0})
 
         train_shards = discover_fineweb_train_shards(max_shards=int(rcfg.num_shards))
-        streamer = BOSAlignedMultiShardStreamer(shard_paths=train_shards, packing_mode="bos_aligned_100pct", max_streams=64)
+        streamer: Any = (
+            EOSBestFitMultiShardStreamer(shard_paths=train_shards, max_streams=64)
+            if cfg.arm == "sr2b_sampled_flat"
+            else BOSAlignedMultiShardStreamer(shard_paths=train_shards, packing_mode="bos_aligned_100pct", max_streams=64)
+        )
         model.enable_compiled_blocks(dynamic=False)
+        full_ro_switched = False
 
         target_m = round(float(rcfg.target_tokens) / 1.0e6, 3)
         grid = (10.0, 25.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 330.0, 400.0, 500.0)
@@ -605,6 +645,10 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                 ema.maybe_update(model, 0, force=True)
                 tail_ema_seeded = True
                 print(f"[{resolved_key}][TAIL EMA SEEDED @ {tokens_seen/1e6:.2f}M] prog={prog:.3f}", flush=True)
+            if isinstance(model.readout, AtgSampledFlatHomodyneReadout) and (not full_ro_switched) and prog >= SR2_SAMPLED_SWITCH_TAU:
+                model.readout.sampled_mode = False
+                full_ro_switched = True
+                print(f"[{resolved_key}][READOUT SWITCH SAMPLED->FULL 50,304 @ {tokens_seen/1e6:.2f}M] prog={prog:.3f}", flush=True)
             cur_ga, lr_mult = resolve_atg_batch_and_lr(prog, rcfg.batch_ramp, rcfg.schedule, mb, int(rcfg.grad_accum), seq_len)
             if cur_ga != last_ga:
                 print(f"[{resolved_key}][BATCH RAMP @ {tokens_seen/1e6:.2f}M] ga={cur_ga} eff_tok={mb*cur_ga*seq_len:,} lr_mult={lr_mult:.4f}", flush=True)
@@ -716,6 +760,34 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                 if f"L{k_m}" in ratios:
                     st_m.update(ratios[f"L{k_m}"])
                 mudd_diag[f"L{k_m}"] = st_m
+        copy_diag: dict[str, Any] = {}
+        if model.copy_head is not None:
+            model.eval()
+            ro_d = model.prepare_eval_readout()
+            x_v, y_v = load_representative_shard0_64k_eval_pack(seq_len=seq_len)
+            acc_c = {"nll_sum": 0.0, "vocab_nll_sum": 0.0, "hit_nll_sum": 0.0, "hit_vocab_nll_sum": 0.0, "n_valid": 0, "n_in_ctx": 0, "g_sum": 0.0, "g_max": 0.0}
+            with torch.no_grad():
+                for b0 in range(0, int(x_v.size(0)), eval_bsz):
+                    xb_d = x_v[b0 : b0 + eval_bsz].to(device=dev, dtype=torch.long).clamp(0, 50256)
+                    yb_d = y_v[b0 : b0 + eval_bsz].to(device=dev, dtype=torch.long).clamp(0, 50256)
+                    h_d, d_d = model.forward_features(xb_d, eval_mode=True)
+                    hf_d = h_d.float()
+                    xc_d = (hf_d * torch.rsqrt((hf_d * hf_d).sum(dim=-1, keepdim=True) + 1.0e-6)).to(h_d.dtype)
+                    r_d = model.copy_head.evaluate_batch_blended(model.readout, xc_d, xb_d, yb_d, d_d, ro_d)
+                    for k_c in ("nll_sum", "vocab_nll_sum", "hit_nll_sum", "hit_vocab_nll_sum", "n_valid", "n_in_ctx", "g_sum"):
+                        acc_c[k_c] += r_d[k_c]
+                    acc_c["g_max"] = max(acc_c["g_max"], float(r_d["g_max"]))
+            nv, ni = max(1, int(acc_c["n_valid"])), max(1, int(acc_c["n_in_ctx"]))
+            copy_diag = {
+                "mean_g_t": round(acc_c["g_sum"] / nv, 5),
+                "max_g_t": round(acc_c["g_max"], 5),
+                "in_ctx_pct": round(100.0 * ni / nv, 3),
+                "vocab_only_ce": round(acc_c["vocab_nll_sum"] / nv, 6),
+                "blended_ce": round(acc_c["nll_sum"] / nv, 6),
+                "overall_copy_delta": round((acc_c["nll_sum"] - acc_c["vocab_nll_sum"]) / nv, 6),
+                "copy_hit_nll_savings": round((acc_c["hit_vocab_nll_sum"] - acc_c["hit_nll_sum"]) / ni, 6),
+                "copy_gate_bias": round(float(model.copy_head.copy_gate_bias.item()), 5),
+            }
         total_ef = round(float(tokens_seen) * float(gflops["total_gf"]) / 1.0e9, 5)
         summary: dict[str, Any] = {
             "run_key": resolved_key,
@@ -754,6 +826,7 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             "zero_data_peek_verified": True,
             "bilinear_v_gamma_diag": bv_diag if bv_diag else None,
             "mudd_skip_diag": mudd_diag if mudd_diag else None,
+            "copy_head_diag": copy_diag if copy_diag else None,
         }
         logger.finalize(extra_summary=summary)
         if rcfg.json_out is not None:
