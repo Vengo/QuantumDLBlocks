@@ -57,6 +57,7 @@ from qdlblocks.layers.atg_pass2_modules import (
 )
 from qdlblocks.layers.atg_pass3_modules import AtgMultiOffsetBornCopyHead
 from qdlblocks.layers.atg_pass4_sparse import SR4_SPARSE_NUM_ROWS_4M, AtgZeroStateSignTrickSparseTable
+from qdlblocks.layers.atg_pass6_walsh_cplm import SR6_WALSH_DIM, AtgWalsh4HCplmCopyHead
 from qdlblocks.layers.atg_real_compact_wy import AtgRealCompactWYModule
 from qdlblocks.layers.atg_speedrun_blocks import (
     ATG_MUDD_HIDDEN_DIM,
@@ -121,6 +122,7 @@ from qdlblocks.models.wave110_cuda_quantum_gpt import (
     Wave110CudaA2S2Readout,
     Wave110CudaReadoutConfig,
     _CompactWYModule,
+    _ComplexParamLinear,
     _FatReadIn,
     _Psi0Highway,
     _ReadInContainer,
@@ -134,10 +136,11 @@ from qdlblocks.models.wave112_cuda_quantum_gpt import (
 # ==============================================================================
 # Top-of-File Named Constants (Rule 7 of docs/SCRIPT_BEST_PRACTICES.md)
 # ==============================================================================
-ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse")
-ATG_SPARSE_ARMS: tuple[str, ...] = ("sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse")
-ATG_SAMPLED_FLAT_ARMS: tuple[str, ...] = ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse")
-ATG_MULTI_COPY_HEADS: dict[str, int] = {"sr3a_cplm_flat": 1, "sr3b_cplm2h_flat": 2, "sr4b_sparse_signtrick": 2, "sr4a_cplm4h_flat": 4, "sr5a_cplm4h_sparse": 4, "sr5b_8l768_h3_sparse": 4}
+ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
+ATG_SPARSE_ARMS: tuple[str, ...] = ("sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
+ATG_RAW_SGD_SPARSE_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity")
+ATG_SAMPLED_FLAT_ARMS: tuple[str, ...] = ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
+ATG_MULTI_COPY_HEADS: dict[str, int] = {"sr3a_cplm_flat": 1, "sr3b_cplm2h_flat": 2, "sr4b_sparse_signtrick": 2, "sr4a_cplm4h_flat": 4, "sr5a_cplm4h_sparse": 4, "sr5b_8l768_h3_sparse": 4, "sr6a_parity_8l768": 4}
 ATG_D1_HADAMARD_ALPHA_INIT: float = 0.0
 ATG_D2_QV_GATE_BIAS_INIT: float = 2.0
 ATG_F1_BILINEAR_V_GAMMA_INIT: float = 0.0
@@ -237,6 +240,8 @@ class AtgRealHilbertConfig:
     vac_scale_override: float = 0.0
     sparse_num_rows: int = SR4_SPARSE_NUM_ROWS_4M
     sampled_switch_tau: float = SR2_SAMPLED_SWITCH_TAU
+    mtp_weight: float = 0.0
+    mtp_skip_tau: float = 0.35
     readout_cfg: Wave110CudaReadoutConfig = field(
         default_factory=lambda: Wave110CudaReadoutConfig(
             readout_mode="a2_s2", d_model_ri=2 * ATG_DEFAULT_D_C, vocab_size=W110_CUDA_VALID_VOCAB, vocab_pad=W110_CUDA_VOCAB_PAD, tail_dim=ATG_DEFAULT_D_C
@@ -688,8 +693,9 @@ class AtgRealHilbertGPT(nn.Module):
         wy_set = set() if (cfg.arm == "c2_gdn2" or cfg.arm.startswith("sr")) else set(resolve_w110_compact_wy_layers(n_l))
 
         self.read_in = _ReadInContainer(int(rc.vocab_pad), d_c, dt)
+        sp_mode = "raw_sgd" if cfg.arm in ATG_RAW_SGD_SPARSE_ARMS else "sign_sgd"
         self.sparse_table: AtgZeroStateSignTrickSparseTable | None = (
-            AtgZeroStateSignTrickSparseTable(2 * d_c, num_rows=(4096 if int(rc.vocab_size) < 10_000 else int(cfg.sparse_num_rows)), dtype=dt)
+            AtgZeroStateSignTrickSparseTable(2 * d_c, num_rows=(4096 if int(rc.vocab_size) < 10_000 else int(cfg.sparse_num_rows)), dtype=dt, opt_mode=sp_mode)
             if cfg.arm in ATG_SPARSE_ARMS
             else None
         )
@@ -708,10 +714,14 @@ class AtgRealHilbertGPT(nn.Module):
         )
         if cfg.arm == "sr2a_cplm_copy":
             self.copy_head: nn.Module | None = AtgBornCopyPointerHead(2 * d_c, dtype=dt)
+        elif cfg.arm == "sr6b_w134_full_parity":
+            self.copy_head = AtgWalsh4HCplmCopyHead(2 * d_c, vocab_pad=int(rc.vocab_pad), dtype=dt)
         elif cfg.arm in ATG_MULTI_COPY_HEADS:
             self.copy_head = AtgMultiOffsetBornCopyHead(2 * d_c, n_copy_heads=ATG_MULTI_COPY_HEADS[cfg.arm], dtype=dt)
         else:
             self.copy_head = None
+        self.mtp_unitary: _ComplexParamLinear | None = _ComplexParamLinear(d_c, d_c, dt) if (cfg.arm == "sr6b_w134_full_parity" and float(cfg.mtp_weight) > 0.0) else None
+        self.mtp_active: bool = self.mtp_unitary is not None
         if cfg.arm == "o26_readout":
             self.readout: nn.Module = AtgTiedHomodynePlusReadout(rc, dt)
         elif cfg.arm in ATG_SAMPLED_FLAT_ARMS:
@@ -772,6 +782,8 @@ class AtgRealHilbertGPT(nn.Module):
         x0 = self._readin_forward(idx_l, doc_ids, use_ste)
         if self.sparse_table is not None:
             x0 = x0 + self.sparse_table(idx_l, doc_ids, eval_mode=eval_mode)
+            if self.sparse_table.opt_mode == "raw_sgd":
+                x0 = complex_rms_norm_torch(x0)
         dt = x0.dtype
         ves = [self._ve_forward(self.ve_banks[str(i)], idx_l, use_ste) for i in range(len(self.ve_banks))]
         cos_4d, sin_4d = self._rope_cos_sin(idx_l.size(1), x0.device, dt)
@@ -872,6 +884,10 @@ class AtgRealHilbertGPT(nn.Module):
             )
         else:
             loss_ar = self._forward_readout_loss(xc_norm, tgt, eval_mode=eval_mode, precomputed_ro=precomputed_ro)
+        if (not eval_mode) and self.mtp_unitary is not None and self.mtp_active and float(self.cfg.mtp_weight) > 0.0 and idx_t.size(1) >= 2:
+            z_m = self.mtp_unitary(xc_norm[:, :-1, :])
+            y_t2 = torch.where(doc_ids[:, 1:] == doc_ids[:, :-1], tgt[:, 1:], tgt.new_full((), -1))
+            loss_ar = loss_ar + float(self.cfg.mtp_weight) * self.readout.forward_loss(z_m, y_t2, eval_mode=False)
         return (loss_ar, xc_norm.detach()) if return_aux else loss_ar
 
     def count_params_breakdown(self) -> dict[str, int]:
@@ -936,9 +952,14 @@ class AtgRealHilbertGPT(nn.Module):
         wy_fwd = float(n_wy) * (8.0 * float(cfg.d_c * cfg.d_c) + 256.0 * float(cfg.d_c))
         if cfg.arm in ("sr1_mudd_anvil2", "sr1b_mudd_norm"):
             wy_fwd += float(max(0, n_l - 1)) * (2.0 * float(d_real) * float(ATG_MUDD_HIDDEN_DIM))
+        walsh_fwd, mtp_fwd = 0.0, 0.0
         if self.copy_head is not None:
             n_ch = float(getattr(self.copy_head, "n_copy_heads", 1))
             attn_fwd += n_ch * (4.0 * float(d_real) * float(SR2_COPY_DIM) + float(seq_len) * float(SR2_COPY_DIM))
+            if isinstance(self.copy_head, AtgWalsh4HCplmCopyHead):
+                walsh_fwd = 2.0 * float(seq_len) * float(SR6_WALSH_DIM)
+        if self.mtp_unitary is not None and float(cfg.mtp_weight) > 0.0:
+            mtp_fwd = float(cfg.mtp_skip_tau) * (8.0 * float(cfg.d_c * cfg.d_c) + 2.0 * float(SR2_SAMPLED_K) * float(d_real))
         # Read-in lift (n_ph_in->d_c) + num_ve_banks*VE lifts (n_ph_ve->d_attn/2)
         n_ph_in = float(min(512, int(cfg.d_c)))
         n_ph_ve = float(min(int(cfg.ve_num_phases), d_attn // 2))
@@ -957,13 +978,15 @@ class AtgRealHilbertGPT(nn.Module):
             ro_fwd = 2.0 * v_root * float(d_real) + 2.0 * float(d_real) * float(rc.tail_dim) + 0.15 * 2.0 * float(rc.cluster_cap) * float(rc.tail_dim)
 
         scale = 3.0 / 1.0e9
-        tot = (qkv_o_fwd + mlp_fwd + attn_fwd + wy_fwd + lifts_fwd + ro_fwd) * scale
+        tot = (qkv_o_fwd + mlp_fwd + attn_fwd + walsh_fwd + wy_fwd + lifts_fwd + ro_fwd + mtp_fwd) * scale
         return {
             "qkv_o_gf": round(qkv_o_fwd * scale, 4),
             "attn_kernel_gf": round(attn_fwd * scale, 4),
+            "walsh_gf": round(walsh_fwd * scale, 4),
             "mlp_gf": round(mlp_fwd * scale, 4),
             "wy_lifts_gf": round((wy_fwd + lifts_fwd) * scale, 4),
             "readout_gf": round(ro_fwd * scale, 4),
+            "mtp_gf": round(mtp_fwd * scale, 4),
             "total_gf": round(tot, 4),
         }
 
@@ -1066,6 +1089,10 @@ def init_atg_real_hilbert_model(
         ro.povm_theta.copy_(torch.from_numpy(full_th))
         if model.copy_head is not None:
             model.copy_head.reset_copy_parameters(rng)
+        if model.mtp_unitary is not None:
+            mr, mi = _init_complex_ortho_np(cfg.d_c, cfg.d_c, rng)
+            model.mtp_unitary.weight_re.copy_(torch.from_numpy(mr).to(model.mtp_unitary.weight_re.dtype))
+            model.mtp_unitary.weight_im.copy_(torch.from_numpy(mi).to(model.mtp_unitary.weight_im.dtype))
         return model.to(device)
     w_r = rng.standard_normal(ro.w_root.shape).astype(np.float32)
     w_r /= np.linalg.norm(w_r, axis=-1, keepdims=True) + 1.0e-8

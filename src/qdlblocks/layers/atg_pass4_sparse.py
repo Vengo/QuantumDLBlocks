@@ -24,10 +24,13 @@ from torch import Tensor, nn
 # ==============================================================================
 SR4_SPARSE_NUM_ROWS_4M: int = 4_194_304  # 2^22 rows -> 8.000 GiB BF16 at d_real = 1024
 SR4_SPARSE_NUM_ROWS_3M: int = 3_145_728  # 3 * 2^20 rows -> 6.000 GiB BF16 at d_real = 1024
+SR6_SPARSE_NUM_ROWS_6M: int = 6_291_456  # 6 * 2^20 rows -> 9.000 GiB BF16 at d_real = 768
 SR4_SPARSE_UPDATE_CHUNK: int = 8_192     # 8192 x 1024 fp32 = 32 MiB transient peak during apply_pending_step
 SR4_SPARSE_LR_DEFAULT: float = 0.15
 SR4_SPARSE_PER_HIT_WD: float = 0.001
 SR4_SPARSE_IN_LAMBDA_INIT: float = 0.15
+SR6_SPARSE_IN_LAMBDA_INIT: float = 1.0
+SR6_SPARSE_STEP_CLIP: float = 0.10
 SR4_SPARSE_VALID_VOCAB: int = 50_257
 SR4_SPARSE_VOCAB_PAD: int = 50_304
 SR4_GPT2_VOCAB_PATH: Path = Path(__file__).resolve().parents[3] / ".cache" / "gpt2_vocab.json"
@@ -113,6 +116,49 @@ def compute_bos_isolated_ngram_hashes(
     return idx_bi, mask_bi, idx_tri, mask_tri
 
 
+def compute_bos_isolated_ngram_sign_hashes(
+    idx: Tensor,
+    doc_ids: Tensor,
+    case_lut: Tensor,
+    num_rows: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Compute `<BOS>`-isolated `(idx_bi, mask_bi, sign_bi, idx_tri, mask_tri, sign_tri)` with zero-mean `±1` signs."""
+    bsz, seq_t = idx.shape
+    c0 = case_lut[idx.to(torch.long)]
+    if seq_t > 1:
+        same1 = doc_ids[:, 1:] == doc_ids[:, :-1]
+        mask_bi = torch.cat((doc_ids.new_zeros((bsz, 1), dtype=torch.bool), same1), dim=1)
+        c1 = torch.cat((c0.new_zeros((bsz, 1)), torch.where(same1, c0[:, :-1], c0.new_zeros(()))), dim=1)
+    else:
+        mask_bi = doc_ids.new_zeros((bsz, seq_t), dtype=torch.bool)
+        c1 = c0.new_zeros((bsz, seq_t))
+
+    if seq_t > 2:
+        same2 = doc_ids[:, 2:] == doc_ids[:, :-2]
+        mask_tri = torch.cat((doc_ids.new_zeros((bsz, 2), dtype=torch.bool), same2), dim=1)
+        c2 = torch.cat((c0.new_zeros((bsz, 2)), torch.where(same2, c0[:, :-2], c0.new_zeros(()))), dim=1)
+    else:
+        mask_tri = doc_ids.new_zeros((bsz, seq_t), dtype=torch.bool)
+        c2 = c0.new_zeros((bsz, seq_t))
+
+    hb = ((c1 * 2654435761) ^ (c0 * 2246822519) ^ 0x517CC1B7) & 0x7FFFFFFFFFFFFFFF
+    hb = ((hb ^ (hb >> 16)) * 2246822519) & 0x7FFFFFFFFFFFFFFF
+    hb = (hb ^ (hb >> 13)) & 0x7FFFFFFFFFFFFFFF
+    sb_raw = (c1 * 1597334677) ^ (c0 * 3812015801) ^ 0x27D4EB2D
+    sign_bi = torch.where(mask_bi, torch.where((sb_raw & 1) == 0, 1.0, -1.0), 0.0).to(torch.bfloat16)
+
+    ht = ((c2 * 3266489917) ^ (c1 * 668265263) ^ (c0 * 374761393) ^ 0x9E3779B9) & 0x7FFFFFFFFFFFFFFF
+    ht = ((ht ^ (ht >> 16)) * 668265263) & 0x7FFFFFFFFFFFFFFF
+    ht = (ht ^ (ht >> 13)) & 0x7FFFFFFFFFFFFFFF
+    st_raw = (c2 * 2869860233) ^ (c1 * 2246822519) ^ (c0 * 3266489917) ^ 0x165667B1
+    sign_tri = torch.where(mask_tri, torch.where((st_raw & 1) == 0, 1.0, -1.0), 0.0).to(torch.bfloat16)
+
+    mod_r = max(1, int(num_rows) - 1)
+    idx_bi = torch.where(mask_bi, torch.remainder(hb, mod_r) + 1, hb.new_zeros(()))
+    idx_tri = torch.where(mask_tri, torch.remainder(ht, mod_r) + 1, ht.new_zeros(()))
+    return idx_bi, mask_bi, sign_bi, idx_tri, mask_tri, sign_tri
+
+
 class _ZeroStateSignTrickGatherFn(torch.autograd.Function):
     """Gather `(B, T, D)` bigram+trigram slices outside dense AdamW and buffer active sparse grads."""
 
@@ -122,40 +168,42 @@ class _ZeroStateSignTrickGatherFn(torch.autograd.Function):
         dummy_scale: Tensor,
         table: Tensor,
         idx_bi: Tensor,
-        mask_bi: Tensor,
+        s_bi: Tensor,
         idx_tri: Tensor,
-        mask_tri: Tensor,
+        s_tri: Tensor,
         owner: Any,
     ) -> Tensor:
         bsz, seq_t = idx_bi.shape
         d_real = int(table.size(1))
         e_bi = table.index_select(0, idx_bi.reshape(-1)).view(bsz, seq_t, d_real)
         e_tri = table.index_select(0, idx_tri.reshape(-1)).view(bsz, seq_t, d_real)
-        m_bi = mask_bi.to(e_bi.dtype).unsqueeze(-1)
-        m_tri = mask_tri.to(e_tri.dtype).unsqueeze(-1)
-        out = 0.5 * (e_bi * m_bi + e_tri * m_tri)
-        ctx.save_for_backward(idx_bi, mask_bi, idx_tri, mask_tri)
+        out = e_bi * s_bi.to(e_bi.dtype).unsqueeze(-1) + e_tri * s_tri.to(e_tri.dtype).unsqueeze(-1)
+        ctx.save_for_backward(idx_bi, s_bi, idx_tri, s_tri)
         ctx.owner = owner
         return out * dummy_scale.to(out.dtype)
 
     @staticmethod
     def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
-        idx_bi, mask_bi, idx_tri, mask_tri = ctx.saved_tensors
+        idx_bi, s_bi, idx_tri, s_tri = ctx.saved_tensors
         owner: AtgZeroStateSignTrickSparseTable = ctx.owner
         if owner.record_grads:
             d_real = int(grad_out.size(-1))
-            g_flat = (0.5 * grad_out.detach()).reshape(-1, d_real)
-            mb_f = mask_bi.reshape(-1)
-            mt_f = mask_tri.reshape(-1)
+            g_det = grad_out.detach().reshape(-1, d_real)
+            sb_f = s_bi.reshape(-1)
+            st_f = s_tri.reshape(-1)
+            mb_f = sb_f != 0
+            mt_f = st_f != 0
             ids_cat = torch.cat((idx_bi.reshape(-1)[mb_f], idx_tri.reshape(-1)[mt_f]), dim=0)
-            g_cat = torch.cat((g_flat[mb_f], g_flat[mt_f]), dim=0).to(torch.bfloat16)
+            gb = g_det[mb_f] * sb_f[mb_f].to(g_det.dtype).unsqueeze(-1)
+            gt = g_det[mt_f] * st_f[mt_f].to(g_det.dtype).unsqueeze(-1)
+            g_cat = torch.cat((gb, gt), dim=0).to(torch.bfloat16)
             if ids_cat.numel() > 0:
                 owner.accumulate_microbatch_grads_bf16(ids_cat, g_cat)
         return None, None, None, None, None, None, None
 
 
 class AtgZeroStateSignTrickSparseTable(nn.Module):
-    """Full-width (`3M/4M x 1024` BF16) zero-state sign-trick `<BOS>`-isolated bigram+trigram table (`x0_only`)."""
+    """Full-width (`3M/4M/6M`) zero-state `<BOS>`-isolated bigram+trigram table (`sign_sgd` or TPU `raw_sgd`)."""
 
     def __init__(
         self,
@@ -164,13 +212,18 @@ class AtgZeroStateSignTrickSparseTable(nn.Module):
         sparse_lr: float = SR4_SPARSE_LR_DEFAULT,
         per_hit_wd: float = SR4_SPARSE_PER_HIT_WD,
         dtype: torch.dtype = torch.bfloat16,
+        opt_mode: str = "sign_sgd",
     ) -> None:
         super().__init__()
+        if str(opt_mode) not in ("sign_sgd", "raw_sgd"):
+            raise ValueError(f"Unsupported opt_mode={opt_mode!r}; expected 'sign_sgd' or 'raw_sgd'")
         self.d_real = int(d_real)
         self.num_rows = int(num_rows)
         self.sparse_lr = float(sparse_lr)
         self.per_hit_wd = float(per_hit_wd)
         self.table_dtype = dtype
+        self.opt_mode = str(opt_mode)
+        self.in_lambda_init = SR6_SPARSE_IN_LAMBDA_INIT if self.opt_mode == "raw_sgd" else SR4_SPARSE_IN_LAMBDA_INIT
         self.record_grads: bool = True
 
         # Non-persistent buffers: lazily allocated on target device (0 host CPU RAM peak, 0 AdamW state).
@@ -180,10 +233,11 @@ class AtgZeroStateSignTrickSparseTable(nn.Module):
         self.register_buffer("table", torch.empty((0, self.d_real), dtype=dtype), persistent=False)
         self.register_buffer("dummy_one", torch.ones((), dtype=torch.float32), persistent=False)
         # Learnable scalar x0_only injection amplitude (initialized nonzero so Step-1 sparse grads flow immediately).
-        self.in_lambda = nn.Parameter(torch.full((), SR4_SPARSE_IN_LAMBDA_INIT, dtype=torch.float32))
+        self.in_lambda = nn.Parameter(torch.full((), self.in_lambda_init, dtype=torch.float32))
 
         self._acc_ids: Tensor | None = None
         self._acc_grads: Tensor | None = None
+        self._acc_counts: Tensor | None = None
         self._total_updates: int = 0
         self._last_step_unique_rows: int = 0
         self._last_step_nonzero_upd_frac: float = 0.0
@@ -196,10 +250,10 @@ class AtgZeroStateSignTrickSparseTable(nn.Module):
 
     @torch.no_grad()
     def reset_sparse_parameters(self) -> None:
-        """Zero-initialize table so Step-0 matches `SR-3b` bit-for-bit, with live `in_lambda`."""
+        """Zero-initialize table so Step-0 matches dense baseline bit-for-bit, with live `in_lambda`."""
         if self.table.size(0) == self.num_rows:
             self.table.zero_()
-        self.in_lambda.fill_(SR4_SPARSE_IN_LAMBDA_INIT)
+        self.in_lambda.fill_(self.in_lambda_init)
         self.clear_pending_grads()
         self._total_updates = 0
         self._last_step_unique_rows = 0
@@ -208,69 +262,92 @@ class AtgZeroStateSignTrickSparseTable(nn.Module):
     def clear_pending_grads(self) -> None:
         self._acc_ids = None
         self._acc_grads = None
+        self._acc_counts = None
 
     @torch.no_grad()
     def accumulate_microbatch_grads_bf16(self, ids_cat: Tensor, g_cat_bf16: Tensor) -> None:
-        """In-place deduplicated BF16 grad accumulation across `ga` microbatches (`<= 180 MiB` at `ga=4`)."""
+        """In-place deduplicated BF16 grad + hit-count accumulation across `ga` microbatches (`<= 180 MiB`)."""
         u_ids, inv = torch.unique(ids_cat, return_inverse=True)
-        g_u = torch.zeros((int(u_ids.size(0)), self.d_real), device=g_cat_bf16.device, dtype=torch.bfloat16)
+        n_u = int(u_ids.size(0))
+        g_u = torch.zeros((n_u, self.d_real), device=g_cat_bf16.device, dtype=torch.bfloat16)
         g_u.index_add_(0, inv, g_cat_bf16)
-        if self._acc_ids is None or self._acc_grads is None:
+        c_u = torch.zeros((n_u,), device=g_cat_bf16.device, dtype=torch.float32)
+        c_u.index_add_(0, inv, torch.ones((int(inv.size(0)),), device=g_cat_bf16.device, dtype=torch.float32))
+        if self._acc_ids is None or self._acc_grads is None or self._acc_counts is None:
             self._acc_ids = u_ids
             self._acc_grads = g_u
+            self._acc_counts = c_u
             return
         cat_ids = torch.cat((self._acc_ids, u_ids), dim=0)
         cat_g = torch.cat((self._acc_grads, g_u), dim=0)
-        self._acc_ids = None
-        self._acc_grads = None
+        cat_c = torch.cat((self._acc_counts, c_u), dim=0)
+        self._acc_ids, self._acc_grads, self._acc_counts = None, None, None
         m_ids, m_inv = torch.unique(cat_ids, return_inverse=True)
-        m_g = torch.zeros((int(m_ids.size(0)), self.d_real), device=cat_g.device, dtype=torch.bfloat16)
+        n_m = int(m_ids.size(0))
+        m_g = torch.zeros((n_m, self.d_real), device=cat_g.device, dtype=torch.bfloat16)
         m_g.index_add_(0, m_inv, cat_g)
+        m_c = torch.zeros((n_m,), device=cat_g.device, dtype=torch.float32)
+        m_c.index_add_(0, m_inv, cat_c)
         self._acc_ids = m_ids
         self._acc_grads = m_g
+        self._acc_counts = m_c
 
     def forward(self, idx: Tensor, doc_ids: Tensor, eval_mode: bool = False) -> Tensor:
         """Return `<BOS>`-isolated `(B, T, d_real)` sparse residual to add directly to `x0`."""
         tbl = self._ensure_table(idx.device)
-        idx_bi, mask_bi, idx_tri, mask_tri = compute_bos_isolated_ngram_hashes(idx, doc_ids, self.case_lut, self.num_rows)
+        if self.opt_mode == "raw_sgd":
+            idx_bi, _, s_bi, idx_tri, _, s_tri = compute_bos_isolated_ngram_sign_hashes(idx, doc_ids, self.case_lut, self.num_rows)
+        else:
+            idx_bi, m_bi, idx_tri, m_tri = compute_bos_isolated_ngram_hashes(idx, doc_ids, self.case_lut, self.num_rows)
+            s_bi = m_bi.to(torch.bfloat16) * 0.5
+            s_tri = m_tri.to(torch.bfloat16) * 0.5
         if eval_mode or (not torch.is_grad_enabled()):
             bsz, seq_t = idx_bi.shape
             e_bi = tbl.index_select(0, idx_bi.reshape(-1)).view(bsz, seq_t, self.d_real)
             e_tri = tbl.index_select(0, idx_tri.reshape(-1)).view(bsz, seq_t, self.d_real)
-            raw = 0.5 * (e_bi * mask_bi.to(e_bi.dtype).unsqueeze(-1) + e_tri * mask_tri.to(e_tri.dtype).unsqueeze(-1))
+            raw = e_bi * s_bi.to(e_bi.dtype).unsqueeze(-1) + e_tri * s_tri.to(e_tri.dtype).unsqueeze(-1)
         else:
             # dummy_scale triggers backward through _ZeroStateSignTrickGatherFn even with non-param table.
             raw = _ZeroStateSignTrickGatherFn.apply(
                 self.in_lambda * 0.0 + self.dummy_one,
                 tbl,
                 idx_bi,
-                mask_bi,
+                s_bi,
                 idx_tri,
-                mask_tri,
+                s_tri,
                 self,
             )
         scale = self.in_lambda.float().to(raw.dtype)
         return raw * scale
 
     @torch.no_grad()
-    def apply_pending_step(self, lr_mult: float) -> dict[str, float]:
-        """Apply chunked zero-state SignSGD + per-hit WD (`0.001`) in place (`<= 32 MiB` transient fp32 peak)."""
-        if self._acc_ids is None or self._acc_grads is None:
+    def apply_pending_step(self, lr_mult: float, step_total_tokens: int = 16_384) -> dict[str, float]:
+        """Apply chunked zero-state `raw_sgd` (TPU `W134 I1` parity) or `sign_sgd` + per-hit WD (`0.001`)."""
+        if self._acc_ids is None or self._acc_grads is None or self._acc_counts is None:
             return {"unique_rows": 0.0, "nonzero_upd_frac": 0.0}
-        u_ids, g_u = self._acc_ids, self._acc_grads
-        self._acc_ids = None
-        self._acc_grads = None
+        u_ids, g_u, c_u = self._acc_ids, self._acc_grads, self._acc_counts
+        self._acc_ids, self._acc_grads, self._acc_counts = None, None, None
 
         tbl = self._ensure_table(u_ids.device)
         lr_eff = float(self.sparse_lr) * float(lr_mult)
         wd_keep = 1.0 - float(self.per_hit_wd)
+        tok_scale = float(max(1, int(step_total_tokens)))
         n_u = int(u_ids.size(0))
         nz_cnt, tot_el = 0.0, 0.0
         for c0 in range(0, n_u, SR4_SPARSE_UPDATE_CHUNK):
             c1 = min(n_u, c0 + SR4_SPARSE_UPDATE_CHUNK)
             ids_c = u_ids[c0:c1]
             w_old = tbl.index_select(0, ids_c)
-            w_new = (w_old.float() * wd_keep - lr_eff * torch.sign(g_u[c0:c1].float())).to(w_old.dtype)
+            if self.opt_mode == "raw_sgd":
+                cnt_c = torch.maximum(c_u[c0:c1], c_u.new_ones(())).unsqueeze(-1)
+                g_mean = (g_u[c0:c1].float() * tok_scale) / cnt_c
+                step_d = torch.maximum(
+                    torch.minimum(-lr_eff * g_mean, g_mean.new_full((), SR6_SPARSE_STEP_CLIP)),
+                    g_mean.new_full((), -SR6_SPARSE_STEP_CLIP),
+                )
+                w_new = (w_old.float() * wd_keep + step_d).to(w_old.dtype)
+            else:
+                w_new = (w_old.float() * wd_keep - lr_eff * torch.sign(g_u[c0:c1].float())).to(w_old.dtype)
             nz_cnt += float((w_new != w_old).sum().item())
             tot_el += float(w_new.numel())
             tbl.index_copy_(0, ids_c, w_new)

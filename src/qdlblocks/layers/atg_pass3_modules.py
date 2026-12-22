@@ -474,7 +474,7 @@ def run_pass3_calibration_audit(
     sum_x = torch.zeros((d_ri,), device=dev, dtype=torch.float64)
     n_feat_tok = 0
 
-    n_h = int(model.copy_head.n_copy_heads)
+    n_h = int(getattr(model.copy_head, "n_total_slots", model.copy_head.n_copy_heads))
     tot_nll, tot_vnll, tot_hnll, tot_hvnll = 0.0, 0.0, 0.0, 0.0
     tot_h_hnll = [0.0] * n_h
     hits_1, hits_5, hits_50, hits_1000, n_val, n_ctx = 0, 0, 0, 0, 0, 0
@@ -482,6 +482,7 @@ def run_pass3_calibration_audit(
     g_h_s, g_h_m, w_h_s = [0.0] * n_h, [0.0] * n_h, [0.0] * n_h
     bkt_cnt = [0] * 5
     bkt_nll = [0.0] * 5
+    kappa_s, rho_val, walsh_a_sq = 0.0, None, None
 
     for i0 in range(0, n_seq, batch_size):
         xb = x_val[i0 : min(n_seq, i0 + batch_size)].to(device=dev, dtype=torch.long).clamp(0, 50256)
@@ -521,6 +522,10 @@ def run_pass3_calibration_audit(
         for bi in range(5):
             bkt_cnt[bi] += d["bkt_cnt"][bi]
             bkt_nll[bi] += d["bkt_nll"][bi]
+        if "kappa_tok_sum" in d:
+            kappa_s += float(d["kappa_tok_sum"])
+            rho_val = float(d["rho_val"])
+            walsh_a_sq = d.get("walsh_a_sq")
 
     if was_train:
         model.train()
@@ -567,6 +572,10 @@ def run_pass3_calibration_audit(
     if model.copy_head.copy_split_bias is not None:
         sb = model.copy_head.copy_split_bias.detach().float().cpu()
         copy_diag["copy_split_bias"] = round(float(sb.item()), 5) if sb.ndim == 0 else [round(float(v), 5) for v in sb.tolist()]
+    if rho_val is not None:
+        copy_diag["mean_kappa_tok"] = round(kappa_s / nv, 5)
+        copy_diag["rho"] = round(rho_val, 5)
+        copy_diag["walsh_a_sq"] = walsh_a_sq
 
     return {
         "n_valid_tokens": int(n_val),

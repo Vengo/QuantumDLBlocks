@@ -97,6 +97,7 @@ class Wave110CudaOptimConfig:
     rail_slow_beta: float = 0.98
     rail_fast_weight: float = 0.4385
     rail_engage_step: int = 64
+    allow_narrow_width_boost: bool = False
 
     def __post_init__(self) -> None:
         if str(self.wd_mode) not in W110_OPT_VALID_WD_MODES:
@@ -144,8 +145,9 @@ def partition_wave110_cuda_params(model: nn.Module) -> dict[str, str]:
 
 
 def resolve_wave110_cuda_lrs(d_c: int, cfg: Wave110CudaOptimConfig) -> dict[str, float]:
-    """Compute width-scaled plateau LRs matching `resolve_wave109_effective_lrs`."""
-    ws = math.sqrt(float(W110_OPT_BASE_WIDTH_REF) / float(max(W110_OPT_BASE_WIDTH_REF, int(d_c))))
+    """Compute width-scaled plateau LRs matching `resolve_wave109_effective_lrs` (optional narrow-width boost)."""
+    d_eff = max(64, int(d_c)) if bool(cfg.allow_narrow_width_boost) else max(W110_OPT_BASE_WIDTH_REF, int(d_c))
+    ws = math.sqrt(float(W110_OPT_BASE_WIDTH_REF) / float(d_eff))
     adam_base, beta_base = float(cfg.adam_lr), float(cfg.beta_lr)
     return {
         "width_scale": ws,
