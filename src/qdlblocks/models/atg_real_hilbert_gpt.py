@@ -58,10 +58,19 @@ from qdlblocks.layers.atg_pass2_modules import (
 from qdlblocks.layers.atg_pass3_modules import AtgMultiOffsetBornCopyHead
 from qdlblocks.layers.atg_pass4_sparse import SR4_SPARSE_NUM_ROWS_4M, AtgZeroStateSignTrickSparseTable
 from qdlblocks.layers.atg_pass6_walsh_cplm import SR6_WALSH_DIM, AtgWalsh4HCplmCopyHead
+from qdlblocks.layers.atg_pass7_modules import (
+    SR7_ARMS,
+    AtgRealGQAProj,
+    AtgUncappedSplitGatedSparseTable,
+    compute_sr7_analytical_gflops_per_tok,
+    pair_tst_s2_tensor,
+    slice_tst_s2_causal_targets,
+)
 from qdlblocks.layers.atg_real_compact_wy import AtgRealCompactWYModule
 from qdlblocks.layers.atg_speedrun_blocks import (
     ATG_MUDD_HIDDEN_DIM,
     AtgMuddSkip,
+    AtgTiedHomodynePlusReadout,
     profile_atg_one_step_cuda,
 )
 from qdlblocks.layers.option25_purified_highway import (
@@ -136,10 +145,11 @@ from qdlblocks.models.wave112_cuda_quantum_gpt import (
 # ==============================================================================
 # Top-of-File Named Constants (Rule 7 of docs/SCRIPT_BEST_PRACTICES.md)
 # ==============================================================================
-ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
-ATG_SPARSE_ARMS: tuple[str, ...] = ("sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
-ATG_RAW_SGD_SPARSE_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity")
-ATG_SAMPLED_FLAT_ARMS: tuple[str, ...] = ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
+ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+ATG_SPARSE_ARMS: tuple[str, ...] = ("sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+ATG_RAW_SGD_SPARSE_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+ATG_SAMPLED_FLAT_ARMS: tuple[str, ...] = ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+ATG_WALSH_COPY_ARMS: tuple[str, ...] = ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
 ATG_MULTI_COPY_HEADS: dict[str, int] = {"sr3a_cplm_flat": 1, "sr3b_cplm2h_flat": 2, "sr4b_sparse_signtrick": 2, "sr4a_cplm4h_flat": 4, "sr5a_cplm4h_sparse": 4, "sr5b_8l768_h3_sparse": 4, "sr6a_parity_8l768": 4}
 ATG_D1_HADAMARD_ALPHA_INIT: float = 0.0
 ATG_D2_QV_GATE_BIAS_INIT: float = 2.0
@@ -242,6 +252,7 @@ class AtgRealHilbertConfig:
     sampled_switch_tau: float = SR2_SAMPLED_SWITCH_TAU
     mtp_weight: float = 0.0
     mtp_skip_tau: float = 0.35
+    local_gqa_kv_heads: int = 0
     readout_cfg: Wave110CudaReadoutConfig = field(
         default_factory=lambda: Wave110CudaReadoutConfig(
             readout_mode="a2_s2", d_model_ri=2 * ATG_DEFAULT_D_C, vocab_size=W110_CUDA_VALID_VOCAB, vocab_pad=W110_CUDA_VOCAB_PAD, tail_dim=ATG_DEFAULT_D_C
@@ -302,7 +313,7 @@ class _RealA1QuadKerrMLP(nn.Module):
 class AtgRealHilbertBlock(nn.Module):
     """Single ATG Real-Projection Block (`B2`, `B1-poly`, `B1-pure`, `O26-Readout`, `C1` FD bypass, `C2` GDN-2)."""
 
-    def __init__(self, cfg: AtgRealHilbertConfig, has_wy: bool, has_ve: bool, is_gdn2: bool = False) -> None:
+    def __init__(self, cfg: AtgRealHilbertConfig, has_wy: bool, has_ve: bool, is_gdn2: bool = False, n_kv_heads: int = 0) -> None:
         super().__init__()
         dt = torch.bfloat16 if bool(cfg.bfloat16_weights) else torch.float32
         d_c, d_attn, n_h = int(cfg.d_c), int(cfg.d_attn), int(cfg.n_heads)
@@ -323,50 +334,28 @@ class AtgRealHilbertBlock(nn.Module):
         self.vac_scale = float(cfg.resolved_vac_scale())
 
         self.block_lambdas = nn.Parameter(torch.tensor([1.0, 0.0], dtype=torch.float32))
-        self.qkv_proj = _RealQKV3DLinear(d_real, d_attn, dt, num_slices=4 if self.use_qv_gate else 3)
+        self.qkv_proj: nn.Module = (
+            AtgRealGQAProj(d_real, d_attn, n_h, int(n_kv_heads), dt)
+            if (0 < int(n_kv_heads) < n_h)
+            else _RealQKV3DLinear(d_real, d_attn, dt, num_slices=4 if self.use_qv_gate else 3)
+        )
         self.out_proj = nn.Linear(d_attn, d_real, bias=False, dtype=dt)
         self.attn_gate = nn.Linear(gate_ch, n_h, bias=False, dtype=dt)
         self.vac_raw = nn.Parameter(torch.full((n_h,), W110_CUDA_VAC_RAW_INIT, dtype=torch.float32))
         self.xsa_raw = nn.Parameter(torch.full((n_h,), W110_CUDA_XSA_RAW_INIT, dtype=torch.float32))
         self.attn_gamma_raw = nn.Parameter(torch.full((n_h,), float(cfg.gamma_raw_init), dtype=torch.float32))
-        if self.use_hadamard_keys:
-            self.hadamard_alpha: nn.Parameter | None = nn.Parameter(torch.full((n_h,), ATG_D1_HADAMARD_ALPHA_INIT, dtype=torch.float32))
-        else:
-            self.register_parameter("hadamard_alpha", None)
-        if self.use_qv_gate:
-            self.qv_gate_bias: nn.Parameter | None = nn.Parameter(torch.full((d_attn,), ATG_D2_QV_GATE_BIAS_INIT, dtype=torch.float32))
-        else:
-            self.register_parameter("qv_gate_bias", None)
-        if self.use_no_z_rmsnorm:
-            self.vac_vec: nn.Parameter | None = nn.Parameter(torch.empty((1, n_h, 1, self.d_real_h), dtype=torch.float32))
-        else:
-            self.register_parameter("vac_vec", None)
-        if has_ve:
-            self.sa_lambdas: nn.Parameter | None = nn.Parameter(torch.tensor([0.5, 0.5], dtype=torch.float32))
-            self.ve_gate: nn.Linear | None = nn.Linear(gate_ch, n_h, bias=False, dtype=dt)
-        else:
-            self.register_parameter("sa_lambdas", None)
-            self.ve_gate = None
-        if self.use_bilinear_vres and has_ve:
-            self.bilinear_v_gamma: nn.Parameter | None = nn.Parameter(torch.full((n_h,), ATG_F1_BILINEAR_V_GAMMA_INIT, dtype=torch.float32))
-        else:
-            self.register_parameter("bilinear_v_gamma", None)
-        if self.use_fd_bypass:
-            self.fd_attn_alpha: nn.Parameter | None = nn.Parameter(torch.full((d_real,), OPTION26_FD_ALPHA_INIT, dtype=torch.float32))
-            self.fd_attn_b: nn.Parameter | None = nn.Parameter(torch.zeros((d_real,), dtype=torch.float32))
-            self.fd_mlp_alpha: nn.Parameter | None = nn.Parameter(torch.full((d_real,), OPTION26_FD_ALPHA_INIT, dtype=torch.float32))
-            self.fd_mlp_b: nn.Parameter | None = nn.Parameter(torch.zeros((d_real,), dtype=torch.float32))
-        else:
-            self.register_parameter("fd_attn_alpha", None)
-            self.register_parameter("fd_attn_b", None)
-            self.register_parameter("fd_mlp_alpha", None)
-            self.register_parameter("fd_mlp_b", None)
-        if self.is_gdn2:
-            self.gdn_lambda_gate: nn.Linear | None = nn.Linear(d_real, n_h, bias=True, dtype=dt)
-            self.gdn_bw_proj: nn.Linear | None = nn.Linear(d_real, d_attn, bias=True, dtype=dt)
-        else:
-            self.gdn_lambda_gate = None
-            self.gdn_bw_proj = None
+        self.hadamard_alpha: nn.Parameter | None = nn.Parameter(torch.full((n_h,), ATG_D1_HADAMARD_ALPHA_INIT, dtype=torch.float32)) if self.use_hadamard_keys else None
+        self.qv_gate_bias: nn.Parameter | None = nn.Parameter(torch.full((d_attn,), ATG_D2_QV_GATE_BIAS_INIT, dtype=torch.float32)) if self.use_qv_gate else None
+        self.vac_vec: nn.Parameter | None = nn.Parameter(torch.empty((1, n_h, 1, self.d_real_h), dtype=torch.float32)) if self.use_no_z_rmsnorm else None
+        self.sa_lambdas: nn.Parameter | None = nn.Parameter(torch.tensor([0.5, 0.5], dtype=torch.float32)) if has_ve else None
+        self.ve_gate: nn.Linear | None = nn.Linear(gate_ch, n_h, bias=False, dtype=dt) if has_ve else None
+        self.bilinear_v_gamma: nn.Parameter | None = nn.Parameter(torch.full((n_h,), ATG_F1_BILINEAR_V_GAMMA_INIT, dtype=torch.float32)) if (self.use_bilinear_vres and has_ve) else None
+        self.fd_attn_alpha: nn.Parameter | None = nn.Parameter(torch.full((d_real,), OPTION26_FD_ALPHA_INIT, dtype=torch.float32)) if self.use_fd_bypass else None
+        self.fd_attn_b: nn.Parameter | None = nn.Parameter(torch.zeros((d_real,), dtype=torch.float32)) if self.use_fd_bypass else None
+        self.fd_mlp_alpha: nn.Parameter | None = nn.Parameter(torch.full((d_real,), OPTION26_FD_ALPHA_INIT, dtype=torch.float32)) if self.use_fd_bypass else None
+        self.fd_mlp_b: nn.Parameter | None = nn.Parameter(torch.zeros((d_real,), dtype=torch.float32)) if self.use_fd_bypass else None
+        self.gdn_lambda_gate: nn.Linear | None = nn.Linear(d_real, n_h, bias=True, dtype=dt) if self.is_gdn2 else None
+        self.gdn_bw_proj: nn.Linear | None = nn.Linear(d_real, d_attn, bias=True, dtype=dt) if self.is_gdn2 else None
         self.compact_wy: nn.Module | None = (
             (AtgRealCompactWYModule(d_real, dt) if self.arm in ("e1_real_wy64", "f1_bilinear_vres", "f2_e1_e2_stacked") else _CompactWYModule(d_c, dt)) if has_wy else None
         )
@@ -542,8 +531,13 @@ class AtgRealHilbertBlock(nn.Module):
             h, c_byp = self._fd_split_norm_input(x, self.fd_attn_alpha, self.fd_attn_b)
         else:
             h = complex_rms_norm_torch(x)
-        qkv = self.qkv_proj(h).reshape(bsz, seq_t, 4 if self.use_qv_gate else 3, n_h, d_rh)
-        q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+        if isinstance(self.qkv_proj, AtgRealGQAProj):
+            q, k, v = self.qkv_proj(h)
+            qkv_g: Tensor | None = None
+        else:
+            qkv = self.qkv_proj(h).reshape(bsz, seq_t, 4 if self.use_qv_gate else 3, n_h, d_rh)
+            q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+            qkv_g = qkv[:, :, 3] if self.use_qv_gate else None
 
         if ve_r is not None and self.ve_gate is not None and self.sa_lambdas is not None:
             vg_w = (self.ve_gate.weight.float() * self._gate_scale(self.ve_gate.weight)).to(self.ve_gate.weight.dtype)
@@ -559,8 +553,8 @@ class AtgRealHilbertBlock(nn.Module):
         ag_raw = torch.matmul(h[..., : self.gate_ch].to(ag_w.dtype), ag_w.transpose(-1, -2))
         ag = (2.0 * rational_sigmoid_01_torch(ag_raw)).unsqueeze(-1).to(dt)
         o_flat = (o_h.transpose(1, 2) * ag).reshape(bsz, seq_t, self.d_attn)
-        if self.use_qv_gate and self.qv_gate_bias is not None:
-            g_raw = qkv[:, :, 3].reshape(bsz, seq_t, self.d_attn).float() + self.qv_gate_bias.float().view(1, 1, -1)
+        if self.use_qv_gate and self.qv_gate_bias is not None and qkv_g is not None:
+            g_raw = qkv_g.reshape(bsz, seq_t, self.d_attn).float() + self.qv_gate_bias.float().view(1, 1, -1)
             o_flat = o_flat * rational_sigmoid_01_torch(g_raw).to(dt)
         y_attn = self.out_proj(o_flat.to(self.out_proj.weight.dtype))
         if c_byp is not None:
@@ -589,95 +583,6 @@ class AtgRealHilbertBlock(nn.Module):
         return self.forward_mlp_stage(x, resid_scale)
 
 
-class AtgTiedHomodynePlusReadout(nn.Module):
-    """Flat tied `2b_r1_homodyne_plus` (`u^8` + `vac_proj`/`lo_proj`) readout tied to `_FatReadIn` via exact adjoint lift."""
-
-    def __init__(self, rc: Wave110CudaReadoutConfig, dtype: torch.dtype) -> None:
-        super().__init__()
-        self.rc = rc
-        self.d_ri = int(rc.d_model_ri)
-        self.valid_vocab = int(rc.vocab_size)
-        self.slice_tokens = min(int(rc.chunk_tokens), OP26_HPLUS_SLICE_TOKENS)
-        self.b_raw = nn.Parameter(torch.zeros((), dtype=torch.float32))
-        self.lo_bias = nn.Parameter(torch.zeros((), dtype=torch.float32))
-        self.coinc_raw = nn.Parameter(torch.tensor(0.25, dtype=torch.float32))
-        self.vac_proj = nn.Linear(self.d_ri, W110_CUDA_VACUUM_DIM, bias=False, dtype=dtype)
-        self.lo_proj = nn.Linear(self.d_ri, 1, bias=False, dtype=dtype)
-        self.povm_theta = nn.Parameter(torch.zeros((self.valid_vocab,), dtype=torch.float32))
-
-    def _compute_ctrl_and_scalars(self, z_flat: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        rc = self.rc
-        beta_eff = compute_capped_beta_eff_torch(self.b_raw, self.d_ri, rc.beta_floor_ratio, rc.beta_slope, rc.beta_max)
-        zp = z_flat.to(self.vac_proj.weight.dtype)
-        vac_amp = self.vac_proj(zp).float()
-        s_row = beta_eff * torch.rsqrt(1.0 + (vac_amp * vac_amp).sum(dim=-1))
-        lo_raw = self.lo_proj(zp).float().squeeze(-1) + self.lo_bias.float()
-        d_row = W110_CUDA_LO_DETUNE_MAX * (lo_raw * torch.rsqrt(1.0 + lo_raw * lo_raw))
-        g_r = self.coinc_raw.float()
-        gamma_c = float(rc.coinc_max) * ((g_r * g_r) / (1.0 + g_r * g_r))
-        povm_w = positive_povm_weights_torch(self.povm_theta, torch.ones((self.valid_vocab,), device=z_flat.device, dtype=torch.float32))
-        return s_row, d_row, gamma_c, povm_w
-
-    def _build_tied_cs(self, fat_readin: _FatReadIn, work_dt: torch.dtype, use_ste: bool) -> Tensor:
-        phi = fat_readin.phase_table.phase_fp32
-        ph_tbl = int8_phase_ste_torch(phi) if use_ste else phi
-        p_scale = 1.0 / math.sqrt(float(max(1, int(ph_tbl.size(-1)))))
-        return torch.cat((torch.cos(ph_tbl) * p_scale, torch.sin(ph_tbl) * p_scale), dim=-1).to(work_dt)
-
-    def _project_adjoint(self, z_flat: Tensor, fat_readin: _FatReadIn) -> Tensor:
-        """Exact `q90` (`i * U^H z_flat`) quadrature adjoint so `<i * U^H z, cs_v> == <i * z, U cs_v>` (`0` self-copy spike at Step 0)."""
-        lp = fat_readin.lift_proj
-        return packed_complex_linear_torch(z_flat, lp.weight_im.transpose(0, 1), lp.weight_re.transpose(0, 1))
-
-    @torch.no_grad()
-    def prepare_tied_eval_weights(self, fat_readin: _FatReadIn, work_dt: torch.dtype) -> dict[str, Tensor]:
-        w_cs = self._build_tied_cs(fat_readin, work_dt, use_ste=False)
-        povm_w = positive_povm_weights_torch(self.povm_theta, torch.ones((self.valid_vocab,), device=self.povm_theta.device, dtype=torch.float32))
-        return {"w_cs_t": w_cs[: self.valid_vocab].t().contiguous(), "povm_w": povm_w}
-
-    def forward_loss(self, xc_norm: Tensor, targets: Tensor, fat_readin: _FatReadIn, eval_mode: bool = False) -> Tensor:
-        z_flat = xc_norm.reshape(-1, self.d_ri)
-        z_proj = self._project_adjoint(z_flat, fat_readin)
-        use_ste = bool(self.rc.enable_int8_ste) and (not bool(eval_mode))
-        w_cs = self._build_tied_cs(fat_readin, z_proj.dtype, use_ste=use_ste)
-        s_row, d_row, gamma_c, povm_w = self._compute_ctrl_and_scalars(z_flat)
-        meta = _S2FlatCEMeta(slice_tokens=self.slice_tokens, valid_vocab=self.valid_vocab, save_scores_bf16=True, bf16_grad_w_accum=True)
-        sd_flat = torch.stack((s_row, d_row), dim=0)
-        return _FastS2FlatCEFn.apply(z_proj, w_cs, sd_flat, gamma_c, povm_w, targets.reshape(-1), meta)
-
-    @torch.no_grad()
-    def evaluate_chunked_nll_and_top1(
-        self,
-        xc_norm: Tensor,
-        targets: Tensor,
-        fat_readin: _FatReadIn,
-        precomputed_ro: dict[str, Tensor] | None = None,
-    ) -> tuple[float, int, int]:
-        z_flat = xc_norm.reshape(-1, self.d_ri)
-        z_proj = self._project_adjoint(z_flat, fat_readin)
-        s_row, d_row, gamma_c, povm_live = self._compute_ctrl_and_scalars(z_flat)
-        if precomputed_ro is not None and "w_cs_t" in precomputed_ro:
-            w_t = precomputed_ro["w_cs_t"].to(dtype=z_proj.dtype)
-            povm_w = precomputed_ro["povm_w"]
-        else:
-            w_t = self._build_tied_cs(fat_readin, z_proj.dtype, use_ste=False)[: self.valid_vocab].t().contiguous()
-            povm_w = povm_live
-        t_flat = targets.reshape(-1)
-        n_tok = int(z_proj.size(0))
-        use_c = bool(z_proj.is_cuda and torch._C._len_torch_dispatch_stack() == 0)
-        nll_acc = z_proj.new_zeros((), dtype=torch.float32)
-        hits_acc = z_proj.new_zeros((), dtype=torch.int64)
-        tok_acc = z_proj.new_zeros((), dtype=torch.int64)
-        for s0 in range(0, n_tok, self.slice_tokens):
-            s1 = min(n_tok, s0 + self.slice_tokens)
-            fn = _s2_flat_slice_eval_compiled if (use_c and (s1 - s0) == self.slice_tokens) else _s2_flat_slice_eval_eager
-            nll_s, h_s, c_s = fn(z_proj[s0:s1], w_t, t_flat[s0:s1], s_row[s0:s1], d_row[s0:s1], gamma_c, povm_w)
-            nll_acc = nll_acc + nll_s
-            hits_acc = hits_acc + h_s
-            tok_acc = tok_acc + c_s
-        return float(nll_acc.item()), int(hits_acc.item()), int(tok_acc.item())
-
-
 class AtgRealHilbertGPT(nn.Module):
     """ATG Step 1 Real vs. Complex Hilbert Space LM (`B2`, `B1-poly`, `B1-pure`, `O26-Readout`)."""
 
@@ -694,11 +599,13 @@ class AtgRealHilbertGPT(nn.Module):
 
         self.read_in = _ReadInContainer(int(rc.vocab_pad), d_c, dt)
         sp_mode = "raw_sgd" if cfg.arm in ATG_RAW_SGD_SPARSE_ARMS else "sign_sgd"
-        self.sparse_table: AtgZeroStateSignTrickSparseTable | None = (
-            AtgZeroStateSignTrickSparseTable(2 * d_c, num_rows=(4096 if int(rc.vocab_size) < 10_000 else int(cfg.sparse_num_rows)), dtype=dt, opt_mode=sp_mode)
-            if cfg.arm in ATG_SPARSE_ARMS
-            else None
-        )
+        sp_rows = 4096 if int(rc.vocab_size) < 10_000 else int(cfg.sparse_num_rows)
+        if cfg.arm in SR7_ARMS:
+            self.sparse_table: nn.Module | None = AtgUncappedSplitGatedSparseTable(2 * d_c, num_rows=sp_rows, dtype=dt)
+        elif cfg.arm in ATG_SPARSE_ARMS:
+            self.sparse_table = AtgZeroStateSignTrickSparseTable(2 * d_c, num_rows=sp_rows, dtype=dt, opt_mode=sp_mode)
+        else:
+            self.sparse_table = None
         self.ve_banks = nn.ModuleDict({str(i): _VEBank(int(rc.vocab_pad), n_ph_ve, d_attn // 2, dt) for i in range(n_ve)})
         self.psi0_highway = _Psi0Highway(n_l)
         self.skip_weights = nn.Parameter(torch.full((n_l // 2,), W110_CUDA_SKIP_RAW_INIT, dtype=torch.float32))
@@ -710,18 +617,30 @@ class AtgRealHilbertGPT(nn.Module):
             else None
         )
         self.blocks = nn.ModuleDict(
-            {str(i): AtgRealHilbertBlock(cfg, (i in wy_set), (i < n_ve or (n_l - 1 - i) < n_ve), is_gdn2=(cfg.arm == "c2_gdn2" and win_sched[i] > 0)) for i in range(n_l)}
+            {
+                str(i): AtgRealHilbertBlock(
+                    cfg,
+                    (i in wy_set),
+                    (i < n_ve or (n_l - 1 - i) < n_ve),
+                    is_gdn2=(cfg.arm == "c2_gdn2" and win_sched[i] > 0),
+                    n_kv_heads=(int(cfg.local_gqa_kv_heads) if win_sched[i] > 0 else 0),
+                )
+                for i in range(n_l)
+            }
         )
         if cfg.arm == "sr2a_cplm_copy":
             self.copy_head: nn.Module | None = AtgBornCopyPointerHead(2 * d_c, dtype=dt)
-        elif cfg.arm == "sr6b_w134_full_parity":
+        elif cfg.arm in ATG_WALSH_COPY_ARMS:
             self.copy_head = AtgWalsh4HCplmCopyHead(2 * d_c, vocab_pad=int(rc.vocab_pad), dtype=dt)
         elif cfg.arm in ATG_MULTI_COPY_HEADS:
             self.copy_head = AtgMultiOffsetBornCopyHead(2 * d_c, n_copy_heads=ATG_MULTI_COPY_HEADS[cfg.arm], dtype=dt)
         else:
             self.copy_head = None
-        self.mtp_unitary: _ComplexParamLinear | None = _ComplexParamLinear(d_c, d_c, dt) if (cfg.arm == "sr6b_w134_full_parity" and float(cfg.mtp_weight) > 0.0) else None
+        need_mtp = (cfg.arm == "sr7b_tst_s2_to_s1") or (cfg.arm in ATG_WALSH_COPY_ARMS and float(cfg.mtp_weight) > 0.0)
+        self.mtp_unitary: _ComplexParamLinear | None = _ComplexParamLinear(d_c, d_c, dt) if need_mtp else None
         self.mtp_active: bool = self.mtp_unitary is not None
+        self.tst_s2_active: bool = cfg.arm == "sr7b_tst_s2_to_s1"
+        self.tst_s2_offset: int = 0
         if cfg.arm == "o26_readout":
             self.readout: nn.Module = AtgTiedHomodynePlusReadout(rc, dt)
         elif cfg.arm in ATG_SAMPLED_FLAT_ARMS:
@@ -740,12 +659,13 @@ class AtgRealHilbertGPT(nn.Module):
         self._compiled_blocks = {}
         self._compiled_mudd = {}
 
-    def _rope_cos_sin(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+    def _rope_cos_sin(self, seq_len: int, device: torch.device, dtype: torch.dtype, pos_stride: int = 1) -> tuple[Tensor, Tensor]:
         d_ch = (int(self.cfg.d_attn) // int(self.cfg.n_heads)) // 2
         rot_dims = max(1, d_ch // 2)
         rot_freq = 1.0 / (float(self.cfg.rope_base) ** (torch.arange(rot_dims, device=device, dtype=torch.float32) / float(rot_dims)))
         inv_freq = torch.cat((rot_freq, torch.zeros((d_ch - rot_dims,), device=device, dtype=torch.float32)), dim=0)
-        ang = torch.arange(seq_len, device=device, dtype=torch.float32).unsqueeze(1) * inv_freq.unsqueeze(0)
+        pos = torch.arange(seq_len, device=device, dtype=torch.float32) * float(pos_stride)
+        ang = pos.unsqueeze(1) * inv_freq.unsqueeze(0)
         return torch.cos(ang).to(dtype).view(1, 1, seq_len, d_ch), torch.sin(ang).to(dtype).view(1, 1, seq_len, d_ch)
 
     def _readin_forward(self, idx: Tensor, doc_ids: Tensor, use_ste: bool) -> Tensor:
@@ -773,33 +693,40 @@ class AtgRealHilbertGPT(nn.Module):
         phi = ph_tbl[idx]
         return bank.lift_proj(torch.cat((torch.cos(phi) * p_scale, torch.sin(phi) * p_scale), dim=-1).to(dt))
 
-    def forward_features(self, tokens: Tensor, eval_mode: bool = False) -> tuple[Tensor, Tensor]:
+    def _prepare_token_inputs(self, tokens: Tensor, eval_mode: bool) -> tuple[Tensor, list[Tensor], Tensor]:
         cfg = self.cfg
-        idx = tokens.unsqueeze(0) if tokens.ndim == 1 else tokens
-        idx_l = idx.to(torch.long)
+        idx_l = (tokens.unsqueeze(0) if tokens.ndim == 1 else tokens).to(torch.long)
         doc_ids = torch.cumsum((idx_l == int(cfg.bos_token_id)).to(torch.int32), dim=1)
         use_ste = bool(cfg.readout_cfg.enable_int8_ste) and (not bool(eval_mode))
         x0 = self._readin_forward(idx_l, doc_ids, use_ste)
         if self.sparse_table is not None:
-            x0 = x0 + self.sparse_table(idx_l, doc_ids, eval_mode=eval_mode)
-            if self.sparse_table.opt_mode == "raw_sgd":
-                x0 = complex_rms_norm_torch(x0)
-        dt = x0.dtype
+            sp_out = (
+                self.sparse_table(idx_l, doc_ids, eval_mode=eval_mode, x0_base=x0)
+                if isinstance(self.sparse_table, AtgUncappedSplitGatedSparseTable)
+                else self.sparse_table(idx_l, doc_ids, eval_mode=eval_mode)
+            )
+            x0 = complex_rms_norm_torch(x0 + sp_out) if self.sparse_table.opt_mode == "raw_sgd" else (x0 + sp_out)
         ves = [self._ve_forward(self.ve_banks[str(i)], idx_l, use_ste) for i in range(len(self.ve_banks))]
-        cos_4d, sin_4d = self._rope_cos_sin(idx_l.size(1), x0.device, dt)
-        win_sched = resolve_w110_window_schedule(cfg.num_layers, cfg.window_size, cfg.window_pattern)
+        return x0, ves, doc_ids
 
+    def _run_blocks_stack(
+        self,
+        x0: Tensor,
+        ves: list[Tensor],
+        doc_ids: Tensor,
+        win_sched: list[int],
+        pos_stride: int = 1,
+        eval_mode: bool = False,
+    ) -> Tensor:
+        cfg = self.cfg
+        cos_4d, sin_4d = self._rope_cos_sin(x0.size(1), x0.device, x0.dtype, pos_stride=pos_stride)
         x0_f = x0.float()
         x0_unit = x0_f * torch.rsqrt((x0_f * x0_f).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)
-        x, n_tot, n_half, enc_states = x0, int(cfg.num_layers), int(cfg.num_layers) // 2, []
-        prior_states: list[Tensor] = [x0]
+        x, n_tot, n_half, enc_states, prior_states = x0, int(cfg.num_layers), int(cfg.num_layers) // 2, [], [x0]
         can_compile = bool(self._compiled_blocks) and (torch._C._len_torch_dispatch_stack() == 0)
-
         for idx_l_i in range(n_tot):
             if idx_l_i >= n_half and enc_states:
-                enc_x = enc_states.pop()
-                dec_i = idx_l_i - n_half
-                x = apply_su2_cayley_mirror_skip_torch(x, enc_x, self.su2_skip_t[dec_i], self.su2_skip_p[dec_i], cfg.n_heads)
+                x = apply_su2_cayley_mirror_skip_torch(x, enc_states.pop(), self.su2_skip_t[idx_l_i - n_half], self.su2_skip_p[idx_l_i - n_half], cfg.n_heads)
             x = psi0_highway_torch(x, x0_unit, self.psi0_highway.theta_x0[idx_l_i])
             k_str = str(idx_l_i)
             if self.mudd_skips is not None and k_str in self.mudd_skips:
@@ -819,7 +746,20 @@ class AtgRealHilbertGPT(nn.Module):
                 enc_states.append(x)
             if self.mudd_skips is not None:
                 prior_states.append(x)
-        return complex_rms_norm_torch(x), doc_ids
+        return complex_rms_norm_torch(x)
+
+    def forward_features(self, tokens: Tensor, eval_mode: bool = False) -> tuple[Tensor, Tensor]:
+        x0, ves, doc_ids = self._prepare_token_inputs(tokens, eval_mode=eval_mode)
+        win_sched = resolve_w110_window_schedule(self.cfg.num_layers, self.cfg.window_size, self.cfg.window_pattern)
+        return self._run_blocks_stack(x0, ves, doc_ids, win_sched, pos_stride=1, eval_mode=eval_mode), doc_ids
+
+    def forward_features_tst_s2(self, tokens: Tensor, offset: int = 0, eval_mode: bool = False) -> tuple[Tensor, Tensor]:
+        """Leak-free `s=2` quadrature super-token trunk (`stride=2` RoPE, `W//2` local window, `0` cross-`<BOS>` mix)."""
+        x0_tok, ves_tok, doc_raw = self._prepare_token_inputs(tokens, eval_mode=eval_mode)
+        x0_sup, doc_sup = pair_tst_s2_tensor(x0_tok, doc_raw, offset)
+        ves_sup = [pair_tst_s2_tensor(v_i, doc_raw, offset)[0] for v_i in ves_tok]
+        win_s2 = [w // 2 if w > 0 else 0 for w in resolve_w110_window_schedule(self.cfg.num_layers, self.cfg.window_size, self.cfg.window_pattern)]
+        return self._run_blocks_stack(x0_sup, ves_sup, doc_sup, win_s2, pos_stride=2, eval_mode=eval_mode), doc_raw
 
     def _forward_readout_loss(
         self,
@@ -875,6 +815,15 @@ class AtgRealHilbertGPT(nn.Module):
     ) -> Tensor | tuple[Tensor, Tensor]:
         idx_t = tokens.unsqueeze(0) if tokens.ndim == 1 else tokens
         tgt = targets.unsqueeze(0) if targets.ndim == 1 else targets
+        if (not eval_mode) and self.tst_s2_active and self.mtp_unitary is not None and idx_t.size(1) >= 4:
+            h_sup, doc_raw = self.forward_features_tst_s2(idx_t, offset=self.tst_s2_offset, eval_mode=False)
+            hs_f = h_sup.float()
+            xc_sup = (hs_f * torch.rsqrt((hs_f * hs_f).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)).to(h_sup.dtype)
+            y_p1, y_p2 = slice_tst_s2_causal_targets(tgt, doc_raw, self.tst_s2_offset)
+            loss_p1 = self.readout.forward_loss(xc_sup, y_p1, eval_mode=False)
+            loss_p2 = self.readout.forward_loss(self.mtp_unitary(xc_sup), y_p2, eval_mode=False)
+            loss_ar = 0.5 * (loss_p1 + loss_p2)
+            return (loss_ar, xc_sup.detach()) if return_aux else loss_ar
         h_ri, doc_ids = self.forward_features(idx_t, eval_mode=eval_mode)
         hf = h_ri.float()
         xc_norm = (hf * torch.rsqrt((hf * hf).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)).to(h_ri.dtype)
@@ -926,6 +875,8 @@ class AtgRealHilbertGPT(nn.Module):
 
     def compute_analytical_gflops_per_tok(self, seq_len: int = ATG_DEFAULT_MAX_SEQ_LEN) -> dict[str, float]:
         """Compute exact `3×fwd` analytical GFLOPs/token across all dense stages (Guardrail #2)."""
+        if self.cfg.arm in SR7_ARMS:
+            return compute_sr7_analytical_gflops_per_tok(self, seq_len)
         cfg, rc = self.cfg, self.cfg.readout_cfg
         n_l, d_real, d_attn, d_hid = int(cfg.num_layers), 2 * int(cfg.d_c), int(cfg.d_attn), int(cfg.mlp_d_hid)
         n_h = int(cfg.n_heads)
@@ -1020,10 +971,15 @@ def init_atg_real_hilbert_model(
     # 2. Blocks: Real 3D QKV semi-ortho, zero-init O & w_down, Real Stiefel MLP up, damped Compact-WY
     for i in range(int(cfg.num_layers)):
         blk: AtgRealHilbertBlock = model.blocks[str(i)]  # type: ignore[assignment]
-        qkv_slices = [_init_real_ortho_np(blk.d_attn, blk.d_real, rng) for _ in range(3)]
-        if blk.use_qv_gate:
-            qkv_slices.append(np.zeros((blk.d_attn, blk.d_real), dtype=np.float32))
-        blk.qkv_proj.weight.copy_(torch.from_numpy(np.stack(qkv_slices, axis=0)).to(blk.qkv_proj.weight.dtype))
+        if isinstance(blk.qkv_proj, AtgRealGQAProj):
+            blk.qkv_proj.q_proj.copy_(torch.from_numpy(_init_real_ortho_np(blk.d_attn, blk.d_real, rng)).to(blk.qkv_proj.q_proj.dtype))
+            kv_sl = [_init_real_ortho_np(blk.qkv_proj.d_kv, blk.d_real, rng) for _ in range(2)]
+            blk.qkv_proj.kv_proj.copy_(torch.from_numpy(np.stack(kv_sl, axis=0)).to(blk.qkv_proj.kv_proj.dtype))
+        else:
+            qkv_slices = [_init_real_ortho_np(blk.d_attn, blk.d_real, rng) for _ in range(3)]
+            if blk.use_qv_gate:
+                qkv_slices.append(np.zeros((blk.d_attn, blk.d_real), dtype=np.float32))
+            blk.qkv_proj.weight.copy_(torch.from_numpy(np.stack(qkv_slices, axis=0)).to(blk.qkv_proj.weight.dtype))
         blk.out_proj.weight.zero_()
         blk.attn_gate.weight.zero_()
         if blk.ve_gate is not None:

@@ -68,7 +68,20 @@ from qdlblocks.layers.atg_pass3_modules import (  # noqa: E402
 )
 from qdlblocks.layers.atg_pass4_sparse import SR4_SPARSE_NUM_ROWS_4M  # noqa: E402
 from qdlblocks.layers.atg_pass6_walsh_cplm import AtgWalsh4HCplmCopyHead  # noqa: E402
-from qdlblocks.layers.atg_speedrun_blocks import measure_mudd_rms_ratios  # noqa: E402
+from qdlblocks.layers.atg_pass7_modules import (  # noqa: E402
+    SR7_ARMS,
+    SR7_LOCAL_GQA_KV_HEADS,
+    SR7_LOCAL_WINDOW_SIZE,
+    AtgRealGQAProj,
+    AtgUncappedSplitGatedSparseTable,
+    collect_split_sparse_gate_diag,
+    verify_tst_zero_target_leakage,
+)
+from qdlblocks.layers.atg_speedrun_blocks import (  # noqa: E402
+    check_real_kernel_parity,
+    measure_mudd_rms_ratios,
+    measure_qk_grad_norms,
+)
 from qdlblocks.models.atg_real_hilbert_gpt import (  # noqa: E402
     ATG_DEFAULT_D_ATTN,
     ATG_DEFAULT_D_C,
@@ -76,6 +89,7 @@ from qdlblocks.models.atg_real_hilbert_gpt import (  # noqa: E402
     ATG_DEFAULT_MLP_D_HID,
     ATG_DEFAULT_N_HEADS,
     ATG_DEFAULT_ROPE_BASE,
+    ATG_DEFAULT_WINDOW_SIZE,
     ATG_RTX3090_PEAK_BF16_TF,
     ATG_VALID_ARMS,
     AtgRealHilbertConfig,
@@ -120,9 +134,9 @@ ATG_SR_MIN_LR_MULT: float = 0.10
 ATG_BRAMP_TO_32K_FRAC: float = 0.20
 ATG_BRAMP_TO_64K_FRAC: float = 0.45
 ATG_STEADY_SKIP_STEPS: int = 8
-ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
-ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
-ATG_SR6_PARITY_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity")
+ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+ATG_SR6_PARITY_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
 ATG_SR6_L0_MUON_LR: float = 0.015
 ATG_SR6_L0_ADAM_LR: float = 0.00045
 ATG_SR6_MTP_WEIGHT: float = 0.20
@@ -161,38 +175,26 @@ class AtgSweepRunConfig:
 
 
 def _build_atg_model_cfg(rcfg: AtgSweepRunConfig) -> AtgRealHilbertConfig:
-    """Resolve `AtgRealHilbertConfig` with Wave 127/133/134 speedrun defaults (`d_real=1024` or `768`)."""
+    """Resolve `AtgRealHilbertConfig` with Wave 127/133/134/136 speedrun defaults."""
     is_sr = rcfg.arm in ATG_SPEEDRUN_ARMS
-    is_h3 = rcfg.arm in ("sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity")
+    is_sr7 = rcfg.arm in SR7_ARMS
+    is_h3 = rcfg.arm in ("sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity") or is_sr7
     is_sr6 = rcfg.arm in ATG_SR6_PARITY_ARMS
     d_c = int(rcfg.d_c) if int(rcfg.d_c) > 0 else (384 if is_h3 else (512 if is_sr else ATG_DEFAULT_D_C))
     d_attn = int(rcfg.d_attn) if int(rcfg.d_attn) > 0 else (512 if is_sr else ATG_DEFAULT_D_ATTN)
     n_heads = int(rcfg.n_heads) if int(rcfg.n_heads) > 0 else (4 if is_sr else ATG_DEFAULT_N_HEADS)
     mlp_d_hid = int(rcfg.mlp_d_hid) if int(rcfg.mlp_d_hid) > 0 else (1536 if is_h3 else ATG_DEFAULT_MLP_D_HID)
     n_ve = int(rcfg.num_ve_banks) if int(rcfg.num_ve_banks) > 0 else (8 if is_sr6 else 4)
-    mtp_w = float(rcfg.mtp_weight) if float(rcfg.mtp_weight) >= 0.0 else (ATG_SR6_MTP_WEIGHT if rcfg.arm == "sr6b_w134_full_parity" else 0.0)
-    ro_cfg = Wave110CudaReadoutConfig(
-        readout_mode="a2_s2",
-        d_model_ri=2 * d_c,
-        vocab_size=W110_CUDA_VALID_VOCAB,
-        vocab_pad=W110_CUDA_VOCAB_PAD,
-        tail_dim=d_c,
-    )
+    mtp_w = float(rcfg.mtp_weight) if float(rcfg.mtp_weight) >= 0.0 else (ATG_SR6_MTP_WEIGHT if rcfg.arm in ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split") else 0.0)
+    win_sz = SR7_LOCAL_WINDOW_SIZE if is_sr7 else ATG_DEFAULT_WINDOW_SIZE
+    n_kv = SR7_LOCAL_GQA_KV_HEADS if is_sr7 else 0
+    ro_cfg = Wave110CudaReadoutConfig(readout_mode="a2_s2", d_model_ri=2 * d_c, vocab_size=W110_CUDA_VALID_VOCAB, vocab_pad=W110_CUDA_VOCAB_PAD, tail_dim=d_c)
     return AtgRealHilbertConfig(
-        arm=rcfg.arm,
-        d_c=d_c,
-        d_attn=d_attn,
-        n_heads=n_heads,
-        mlp_d_hid=mlp_d_hid,
-        num_ve_banks=n_ve,
-        rope_base=float(rcfg.rope_base),
-        vac_scale_override=float(rcfg.vac_scale_override),
-        grad_checkpoint_blocks=bool(rcfg.grad_ckpt),
-        sparse_num_rows=int(rcfg.sparse_num_rows),
-        sampled_switch_tau=float(rcfg.sampled_switch_tau),
-        mtp_weight=mtp_w,
-        mtp_skip_tau=float(rcfg.mtp_skip_tau),
-        readout_cfg=ro_cfg,
+        arm=rcfg.arm, d_c=d_c, d_attn=d_attn, n_heads=n_heads, mlp_d_hid=mlp_d_hid, num_ve_banks=n_ve,
+        window_size=win_sz, rope_base=float(rcfg.rope_base), vac_scale_override=float(rcfg.vac_scale_override),
+        grad_checkpoint_blocks=bool(rcfg.grad_ckpt), sparse_num_rows=int(rcfg.sparse_num_rows),
+        sampled_switch_tau=float(rcfg.sampled_switch_tau), mtp_weight=mtp_w, mtp_skip_tau=float(rcfg.mtp_skip_tau),
+        local_gqa_kv_heads=n_kv, readout_cfg=ro_cfg,
     )
 
 
@@ -366,132 +368,6 @@ def _evaluate_atg_official_10m(
     }
 
 
-def _check_real_kernel_parity(dev: torch.device) -> dict[str, Any]:
-    """Verify Triton vs eager FP32 forward & backward parity for `pure_r2` and `poly_aa`."""
-    torch.manual_seed(42)
-    out: dict[str, Any] = {}
-    for sm in ("pure_r2", "poly_aa"):
-        q = torch.randn(2, 4, 128, 128, device=dev, dtype=torch.float32)
-        q = q / (q.norm(dim=-1, keepdim=True) + 1.0e-6)
-        k = torch.randn(2, 4, 128, 128, device=dev, dtype=torch.float32)
-        k = k / (k.norm(dim=-1, keepdim=True) + 1.0e-6)
-        v = torch.randn(2, 4, 128, 128, device=dev, dtype=torch.float32)
-        doc = torch.zeros((2, 128), device=dev, dtype=torch.int32)
-        doc[:, 64:] = 1
-        vac = torch.full((4,), 2.9e-4 if sm == "poly_aa" else 4.0e-3, device=dev, dtype=torch.float32)
-        gam = torch.full((4,), 10.0, device=dev, dtype=torch.float32)
-        g_o = torch.randn_like(v)
-
-        q0, k0, v0, vac0, gam0 = [t.clone().requires_grad_(True) for t in (q, k, v, vac, gam)]
-        o_ref = _eager_real_born_attn(q0, k0, v0, (doc, vac0, gam0), TritonRealBornConfig(score_mode=sm, window_size=64, use_triton=False))
-        (o_ref * g_o).sum().backward()
-
-        q1, k1, v1, vac1, gam1 = [t.clone().requires_grad_(True) for t in (q, k, v, vac, gam)]
-        o_tri = triton_real_born_attn(q1, k1, v1, (doc, vac1, gam1), TritonRealBornConfig(score_mode=sm, window_size=64, use_triton=True))
-        (o_tri * g_o).sum().backward()
-
-        out[sm] = {
-            "fwd_max_abs": round(float((o_ref - o_tri).abs().max().item()), 8),
-            "dq_rel_err": round(float((q0.grad - q1.grad).norm().item() / (q0.grad.norm().item() + 1e-12)), 8),
-            "dk_rel_err": round(float((k0.grad - k1.grad).norm().item() / (k0.grad.norm().item() + 1e-12)), 8),
-            "dv_rel_err": round(float((v0.grad - v1.grad).norm().item() / (v0.grad.norm().item() + 1e-12)), 8),
-            "dvac_rel_err": round(float((vac0.grad - vac1.grad).norm().item() / (vac0.grad.norm().item() + 1e-12)), 8),
-            "dgam_rel_err": round(float((gam0.grad - gam1.grad).norm().item() / (gam0.grad.norm().item() + 1e-12)), 8),
-        }
-    vv = torch.randn(1, 4, 1, 128, device=dev, dtype=torch.float32)
-    vv = vv / (vv.pow(2).mean(dim=-1, keepdim=True).sqrt() + 1.0e-8)
-    q0, k0, v0, vac0, gam0, vv0 = [t.clone().requires_grad_(True) for t in (q, k, v, vac, gam, vv)]
-    o_ref_u = _eager_real_born_attn_unnorm(q0, k0, v0, (doc, vac0, gam0, vv0), TritonRealBornConfig(score_mode="poly_aa", window_size=64, eps=1.0e-12, use_triton=False))
-    (o_ref_u * g_o).sum().backward()
-    q1, k1, v1, vac1, gam1, vv1 = [t.clone().requires_grad_(True) for t in (q, k, v, vac, gam, vv)]
-    o_tri_u = triton_real_born_attn_unnorm(q1, k1, v1, (doc, vac1, gam1, vv1), TritonRealBornConfig(score_mode="poly_aa", window_size=64, eps=1.0e-12, use_triton=True))
-    (o_tri_u * g_o).sum().backward()
-    out["poly_aa_unnorm"] = {
-        "fwd_max_abs": round(float((o_ref_u - o_tri_u).abs().max().item()), 8),
-        "dq_rel_err": round(float((q0.grad - q1.grad).norm().item() / (q0.grad.norm().item() + 1e-12)), 8),
-        "dk_rel_err": round(float((k0.grad - k1.grad).norm().item() / (k0.grad.norm().item() + 1e-12)), 8),
-        "dv_rel_err": round(float((v0.grad - v1.grad).norm().item() / (v0.grad.norm().item() + 1e-12)), 8),
-        "dvac_rel_err": round(float((vac0.grad - vac1.grad).norm().item() / (vac0.grad.norm().item() + 1e-12)), 8),
-        "dgam_rel_err": round(float((gam0.grad - gam1.grad).norm().item() / (gam0.grad.norm().item() + 1e-12)), 8),
-        "dvv_rel_err": round(float((vv0.grad - vv1.grad).norm().item() / (vv0.grad.norm().item() + 1e-12)), 8),
-    }
-    return out
-
-
-def _measure_qk_grad_norms(model: AtgRealHilbertGPT, opt: Wave110CudaRiemannianOptimizer, xb: Tensor, yb: Tensor) -> dict[str, Any]:
-    """Measure Step-1 & Step-2 Q/K/V grad norms (Guardrail #1 vacuum damping audit)."""
-    stats: dict[str, Any] = {}
-    model.train()
-    for step_k in (1, 2):
-        opt.zero_grad()
-        loss = model.forward_loss(xb, yb, eval_mode=False)
-        loss.backward()
-        q_ns, k_ns, v_ns, g_ns, a_ns, vac_ns, vv_ns, bv_ns = [], [], [], [], [], [], [], []
-        for i in range(int(model.cfg.num_layers)):
-            blk = model.blocks[str(i)]
-            g = blk.qkv_proj.weight.grad
-            if g is not None:
-                q_ns.append(float(g[0].float().norm().item()))
-                k_ns.append(float(g[1].float().norm().item()))
-                v_ns.append(float(g[2].float().norm().item()))
-                if g.size(0) >= 4:
-                    g_ns.append(float(g[3].float().norm().item()))
-            if blk.vac_raw.grad is not None:
-                vac_ns.append(float(blk.vac_raw.grad.float().norm().item()))
-            vv = getattr(blk, "vac_vec", None)
-            if vv is not None and vv.grad is not None:
-                vv_ns.append(float(vv.grad.float().norm().item()))
-            ha = getattr(blk, "hadamard_alpha", None)
-            if ha is not None and ha.grad is not None:
-                a_ns.append(float(ha.grad.float().norm().item()))
-            bv = getattr(blk, "bilinear_v_gamma", None)
-            if bv is not None and bv.grad is not None:
-                bv_ns.append(float(bv.grad.float().norm().item()))
-        row_s: dict[str, Any] = {
-            "loss": round(float(loss.item()), 4),
-            "q_grad_mean": round(sum(q_ns) / max(1, len(q_ns)), 6),
-            "k_grad_mean": round(sum(k_ns) / max(1, len(k_ns)), 6),
-            "v_grad_mean": round(sum(v_ns) / max(1, len(v_ns)), 6),
-            "vac_raw_grad_mean": round(sum(vac_ns) / max(1, len(vac_ns)), 6),
-        }
-        if vv_ns:
-            row_s["vac_vec_grad_mean"] = round(sum(vv_ns) / len(vv_ns), 6)
-        if g_ns:
-            row_s["g_grad_mean"] = round(sum(g_ns) / len(g_ns), 6)
-        if a_ns:
-            row_s["hadamard_alpha_grad_mean"] = round(sum(a_ns) / len(a_ns), 6)
-        if bv_ns:
-            row_s["bilinear_v_gamma_grad_mean"] = round(sum(bv_ns) / len(bv_ns), 6)
-        mudd_skips = getattr(model, "mudd_skips", None)
-        if mudd_skips is not None:
-            m_ns = [float(ms.mudd_gate_base_mu.grad.float().norm().item()) for ms in mudd_skips.values() if ms.mudd_gate_base_mu.grad is not None]
-            if m_ns:
-                row_s["mudd_base_mu_grad_mean"] = round(sum(m_ns) / len(m_ns), 6)
-        cp_h = getattr(model, "copy_head", None)
-        if cp_h is not None:
-            if cp_h.copy_gate_bias.grad is not None:
-                row_s["copy_gate_bias_grad"] = round(float(cp_h.copy_gate_bias.grad.float().norm().item()), 6)
-            cs_b = getattr(cp_h, "copy_split_bias", None)
-            if cs_b is not None and cs_b.grad is not None:
-                row_s["copy_split_bias_grad"] = round(float(cs_b.grad.float().norm().item()), 6)
-            q_p = cp_h.q_copy_proj.weight if hasattr(cp_h.q_copy_proj, "weight") else cp_h.q_copy_proj
-            k_p = cp_h.k_copy_proj.weight if hasattr(cp_h.k_copy_proj, "weight") else cp_h.k_copy_proj
-            if q_p.grad is not None:
-                row_s["copy_q_grad_norm"] = round(float(q_p.grad.float().norm().item()), 6)
-            if k_p.grad is not None:
-                row_s["copy_k_grad_norm"] = round(float(k_p.grad.float().norm().item()), 6)
-        sp_t = getattr(model, "sparse_table", None)
-        if sp_t is not None:
-            if sp_t.in_lambda.grad is not None:
-                row_s["sparse_in_lambda_grad"] = round(float(sp_t.in_lambda.grad.abs().item()), 6)
-            sp_st = sp_t.apply_pending_step(1.0)
-            row_s["sparse_unique_rows"] = int(sp_st["unique_rows"])
-            row_s["sparse_nonzero_upd_frac"] = round(float(sp_st["nonzero_upd_frac"]), 5)
-        stats[f"step{step_k}"] = row_s
-        opt.step(lr_mult=1.0)
-    return stats
-
-
 def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     """Run parity, Gate G4, short-side Gram audit, Q/K grad check, 1-step profiler, and compiled tok/s."""
     torch.set_float32_matmul_precision("high")
@@ -501,13 +377,14 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         torch.cuda.manual_seed_all(rcfg.seed)
         torch.cuda.empty_cache()
 
-    parity = _check_real_kernel_parity(dev) if dev.type == "cuda" else {}
+    parity = check_real_kernel_parity(dev) if dev.type == "cuda" else {}
 
     # Gate G4 check on compact model (exact op graph, fast)
     g4_cfg = AtgRealHilbertConfig(
         arm=rcfg.arm, d_c=128, d_attn=128, n_heads=4, num_layers=2, mlp_d_hid=384, num_ve_banks=2,
         max_seq_len=64, window_size=32, use_triton_attn=False,
-        mtp_weight=(ATG_SR6_MTP_WEIGHT if rcfg.arm == "sr6b_w134_full_parity" else 0.0),
+        mtp_weight=(ATG_SR6_MTP_WEIGHT if rcfg.arm in ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split") else 0.0),
+        local_gqa_kv_heads=(SR7_LOCAL_GQA_KV_HEADS if rcfg.arm in SR7_ARMS else 0),
         readout_cfg=Wave110CudaReadoutConfig(d_model_ri=256, tail_dim=128, head_vocab=1024, num_clusters=8, cluster_cap=64, vocab_size=1500, vocab_pad=1536, chunk_tokens=64),
     )
     g4_m = init_atg_real_hilbert_model(g4_cfg, seed=rcfg.seed, device=dev)
@@ -516,6 +393,10 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     with StrictQuantumDispatchMode():
         gl = g4_m.forward_loss(gx, gy, eval_mode=False)
         gl.backward()
+        if getattr(g4_m, "tst_s2_active", False):
+            g4_m.tst_s2_active = False
+            g4_m.mtp_active = False
+            g4_m.forward_loss(gx, gy, eval_mode=False).backward()
     del g4_m
     if dev.type == "cuda":
         torch.cuda.empty_cache()
@@ -533,7 +414,7 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     yb = torch.randint(0, 50257, (mb, ATG_DEFAULT_MAX_SEQ_LEN), device=dev, dtype=torch.long)
 
     # Guardrail #1: Q/K grad norm audit (fresh model copy via step 1 & step 2)
-    qk_grad_stats = _measure_qk_grad_norms(model, opt, xb, yb)
+    qk_grad_stats = measure_qk_grad_norms(model, opt, xb, yb)
     ht_parity: dict[str, float] | None = None
     if isinstance(model.readout, AtgSampledFlatHomodyneReadout):
         with torch.no_grad():
@@ -567,6 +448,11 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     if isinstance(model.copy_head, AtgWalsh4HCplmCopyHead):
         walsh_bos_leak = float(model.copy_head.verify_walsh_bos_isolation(int(cfg.bos_token_id)))
         assert walsh_bos_leak == 0.0, f"Walsh <BOS> isolation violation: max_leak={walsh_bos_leak}"
+    tst_leak_audit: dict[str, float] | None = None
+    if cfg.arm == "sr7b_tst_s2_to_s1":
+        tst_leak_audit = verify_tst_zero_target_leakage(model, int(cfg.bos_token_id))
+        assert tst_leak_audit["tst_target_leak_max"] == 0.0, f"TST target leak: {tst_leak_audit}"
+        assert tst_leak_audit["tst_bos_leak_max"] == 0.0, f"TST <BOS> leak: {tst_leak_audit}"
 
     model.enable_compiled_blocks(dynamic=False)
     if dev.type == "cuda":
@@ -574,6 +460,8 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     t_acc, tok_acc = 0.0, 0
     step_toks_pf = mb * ga_n * ATG_DEFAULT_MAX_SEQ_LEN
     for s_i in range(1, 13):
+        if model.tst_s2_active:
+            model.tst_s2_offset = s_i & 1
         if dev.type == "cuda":
             torch.cuda.synchronize(dev)
         t0 = time.perf_counter()
@@ -601,10 +489,9 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     full50k_peak_gib: float | None = None
     full50k_ga4_tok_s: float | None = None
     if isinstance(model.readout, AtgSampledFlatHomodyneReadout) and dev.type == "cuda":
-        # Check ga=4 sampled peak (with MTP active if present), then ga=4 full-50k peak (MTP dropped at tau>=0.35).
         ga_stress = max(ga_n, 4)
         stress_toks = mb * ga_stress * ATG_DEFAULT_MAX_SEQ_LEN
-        if model.mtp_unitary is not None:
+        if model.mtp_unitary is not None or model.tst_s2_active:
             opt.zero_grad()
             if getattr(model, "sparse_table", None) is not None:
                 model.sparse_table.clear_pending_grads()
@@ -614,6 +501,7 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             if getattr(model, "sparse_table", None) is not None:
                 model.sparse_table.apply_pending_step(1.0, step_total_tokens=stress_toks)
             model.mtp_active = False
+            model.tst_s2_active = False
         model.readout.sampled_mode = False
         t_f0 = 0.0
         for f_i in range(3):
@@ -635,6 +523,8 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         model.readout.sampled_mode = True
         if model.mtp_unitary is not None:
             model.mtp_active = True
+        if cfg.arm == "sr7b_tst_s2_to_s1":
+            model.tst_s2_active = True
     if sparse_preflight is not None and getattr(model, "sparse_table", None) is not None:
         sparse_preflight.update(model.sparse_table.inspect_stats())
 
@@ -669,6 +559,7 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         "full50k_ga4_peak_vram_gib": full50k_peak_gib,
         "full50k_ga4_tok_per_s": full50k_ga4_tok_s,
         "walsh_bos_max_leak": walsh_bos_leak,
+        "tst_leak_audit": tst_leak_audit,
         "resolved_optim_lrs": opt.lrs,
         "sparse_table_preflight": sparse_preflight,
     }
@@ -753,12 +644,14 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         full_ro_switched = False
         grad_ratio_hist: list[dict[str, float]] = []
         step500_sparse_diag: dict[str, Any] | None = None
+        tst_trace: list[dict[str, Any]] = []
+        tst_post_rep_logged = False
 
         target_m = round(float(rcfg.target_tokens) / 1.0e6, 3)
-        grid = (10.0, 25.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 330.0, 400.0, 500.0, 600.0, 700.0, 800.0)
+        grid = (10.0, 25.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 330.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 1100.0)
         ms_list = [m for m in grid if m < target_m - 0.1] + [target_m]
         ms_tok = [int(round(m * 1.0e6)) for m in ms_list]
-        off_eval_set = (150, 330, 500, 700) if target_m > 400.0 else (150, 250, 300, 500)
+        off_eval_set = (150, 330, 500, 700, 900) if target_m > 400.0 else (150, 250, 300, 500)
         ms_idx = 0
         tokens_seen, step_idx, train_wall_s = 0, 0, 0.0
         steady_tokens, steady_wall_s, skipped_steps = 0, 0.0, 0
@@ -779,9 +672,19 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                 model.readout.sampled_mode = False
                 full_ro_switched = True
                 print(f"[{resolved_key}][READOUT SWITCH SAMPLED->FULL 50,304 @ {tokens_seen/1e6:.2f}M] prog={prog:.3f} (tau={cfg.sampled_switch_tau:.2f})", flush=True)
-            if model.mtp_unitary is not None and model.mtp_active and prog >= float(cfg.mtp_skip_tau):
+            if model.tst_s2_active and prog >= float(cfg.mtp_skip_tau):
+                model.eval()
+                pre_rep = _evaluate_atg_rep64k(model, model.prepare_eval_readout(), seq_len, eval_bsz)
+                pre_ema = _run_with_ema_weights_atg(model, ema, lambda: _evaluate_atg_rep64k(model, model.prepare_eval_readout(), seq_len, eval_bsz))
+                model.tst_s2_active = False
+                model.mtp_active = False
+                tst_trace.append({"event": "pre_switch_rep64k", "step": step_idx, "tokens_M": round(tokens_seen / 1e6, 4), "raw_ce": pre_rep["ce"], "ema_ce": pre_ema["ce"]})
+                print(f"[{resolved_key}][TST SWITCH s=2->s=1 @ {tokens_seen/1e6:.2f}M] prog={prog:.3f} pre_Rep64K(raw/ema)={pre_rep['ce']:.4f}/{pre_ema['ce']:.4f}", flush=True)
+            elif model.mtp_unitary is not None and model.mtp_active and (not model.tst_s2_active) and prog >= float(cfg.mtp_skip_tau):
                 model.mtp_active = False
                 print(f"[{resolved_key}][MTP t+2 DROPPED @ {tokens_seen/1e6:.2f}M] prog={prog:.3f} (tau={cfg.mtp_skip_tau:.2f})", flush=True)
+            if model.tst_s2_active:
+                model.tst_s2_offset = step_idx & 1
             cur_ga, lr_mult = resolve_atg_batch_and_lr(prog, rcfg.batch_ramp, rcfg.schedule, mb, int(rcfg.grad_accum), seq_len)
             sched_mult = _resolve_atg_sched_mult(prog, rcfg.schedule)
             if cur_ga != last_ga:
@@ -828,6 +731,15 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             if step_idx > ATG_STEADY_SKIP_STEPS:
                 steady_tokens += step_toks
                 steady_wall_s += dt_s
+            if cfg.arm == "sr7b_tst_s2_to_s1" and 0.340 <= prog <= 0.375 and (step_idx % 5 == 0 or abs(prog - float(cfg.mtp_skip_tau)) < 0.004):
+                tst_trace.append({"event": "step", "step": step_idx, "tokens_M": round(tokens_seen / 1e6, 4), "prog": round(prog, 5), "s2": bool(model.tst_s2_active), "train_ce": round(loss_acc, 4), "gnorm": round(float(step_res.get("grad_norm", 0.0)), 4)})
+            if cfg.arm == "sr7b_tst_s2_to_s1" and (not model.tst_s2_active) and (not tst_post_rep_logged) and prog >= float(cfg.mtp_skip_tau) + 0.01:
+                model.eval()
+                p_rep = _evaluate_atg_rep64k(model, model.prepare_eval_readout(), seq_len, eval_bsz)
+                p_ema = _run_with_ema_weights_atg(model, ema, lambda: _evaluate_atg_rep64k(model, model.prepare_eval_readout(), seq_len, eval_bsz))
+                tst_trace.append({"event": "post_switch_rep64k", "step": step_idx, "tokens_M": round(tokens_seen / 1e6, 4), "raw_ce": p_rep["ce"], "ema_ce": p_ema["ce"]})
+                tst_post_rep_logged = True
+                print(f"[{resolved_key}][TST POST-SWITCH +1% @ {tokens_seen/1e6:.2f}M] Rep64K(raw/ema)={p_rep['ce']:.4f}/{p_ema['ce']:.4f}", flush=True)
 
             steady_tps = float(steady_tokens) / max(1.0e-6, steady_wall_s) if steady_wall_s > 0.0 else float(tokens_seen) / max(1.0e-6, train_wall_s)
             if step_idx == 1 or step_idx % 100 == 0:
@@ -909,13 +821,13 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         copy_diag: dict[str, Any] = {}
         cal_audit_raw: dict[str, Any] | None = None
         cal_audit_ema: dict[str, Any] | None = None
+        split_gate_diag: dict[str, float] | None = None
         if isinstance(model.copy_head, (AtgMultiOffsetBornCopyHead, AtgWalsh4HCplmCopyHead)):
             x_v, y_v = load_representative_shard0_64k_eval_pack(seq_len=seq_len)
             cal_audit_raw = run_pass3_calibration_audit(model, x_v, y_v, batch_size=eval_bsz, device=dev)
-            cal_audit_ema = _run_with_ema_weights_atg(
-                model, ema, lambda: run_pass3_calibration_audit(model, x_v, y_v, batch_size=eval_bsz, device=dev)
-            )
+            cal_audit_ema = _run_with_ema_weights_atg(model, ema, lambda: run_pass3_calibration_audit(model, x_v, y_v, batch_size=eval_bsz, device=dev))
             copy_diag = cal_audit_ema["copy_head_diag"]
+            split_gate_diag = collect_split_sparse_gate_diag(model, x_v, dev)
         elif model.copy_head is not None:
             model.eval()
             ro_d = model.prepare_eval_readout()
@@ -1001,6 +913,8 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             "calibration_audit_ema": cal_audit_ema,
             "sparse_table_step500_diag": step500_sparse_diag,
             "sparse_table_final_diag": model.sparse_table.inspect_stats() if model.sparse_table is not None else None,
+            "split_sparse_gate_diag": split_gate_diag,
+            "tst_transition_trace": tst_trace if tst_trace else None,
         }
         logger.finalize(extra_summary=summary)
         if rcfg.json_out is not None:
