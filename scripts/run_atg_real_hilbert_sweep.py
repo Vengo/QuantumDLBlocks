@@ -72,9 +72,14 @@ from qdlblocks.layers.atg_pass7_modules import (  # noqa: E402
     SR7_ARMS,
     SR7_LOCAL_GQA_KV_HEADS,
     SR7_LOCAL_WINDOW_SIZE,
+    SR7_SPLIT_SPARSE_ARMS,
+    SR8A_TST_SWITCH_TAU,
+    SR8B_COPY_PLATEAU_END_TAU,
+    SR_TST_ARMS,
     AtgRealGQAProj,
     AtgUncappedSplitGatedSparseTable,
     collect_split_sparse_gate_diag,
+    resolve_decoupled_copy_lr_mult,
     verify_tst_zero_target_leakage,
 )
 from qdlblocks.layers.atg_speedrun_blocks import (  # noqa: E402
@@ -134,9 +139,9 @@ ATG_SR_MIN_LR_MULT: float = 0.10
 ATG_BRAMP_TO_32K_FRAC: float = 0.20
 ATG_BRAMP_TO_64K_FRAC: float = 0.45
 ATG_STEADY_SKIP_STEPS: int = 8
-ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
-ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
-ATG_SR6_PARITY_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+ATG_SR6_PARITY_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
 ATG_SR6_L0_MUON_LR: float = 0.015
 ATG_SR6_L0_ADAM_LR: float = 0.00045
 ATG_SR6_MTP_WEIGHT: float = 0.20
@@ -171,14 +176,14 @@ class AtgSweepRunConfig:
     sampled_switch_tau: float = SR2_SAMPLED_SWITCH_TAU
     sparse_min_mult: float = 0.0
     mtp_weight: float = -1.0
-    mtp_skip_tau: float = ATG_SR6_MTP_SKIP_TAU
+    mtp_skip_tau: float = -1.0
 
 
 def _build_atg_model_cfg(rcfg: AtgSweepRunConfig) -> AtgRealHilbertConfig:
-    """Resolve `AtgRealHilbertConfig` with Wave 127/133/134/136 speedrun defaults."""
+    """Resolve `AtgRealHilbertConfig` with Wave 127/133/134/136/138 speedrun defaults."""
     is_sr = rcfg.arm in ATG_SPEEDRUN_ARMS
-    is_sr7 = rcfg.arm in SR7_ARMS
-    is_h3 = rcfg.arm in ("sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity") or is_sr7
+    is_sr7_trunk = rcfg.arm in SR7_SPLIT_SPARSE_ARMS
+    is_h3 = rcfg.arm in ("sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity") or is_sr7_trunk or rcfg.arm in SR_TST_ARMS
     is_sr6 = rcfg.arm in ATG_SR6_PARITY_ARMS
     d_c = int(rcfg.d_c) if int(rcfg.d_c) > 0 else (384 if is_h3 else (512 if is_sr else ATG_DEFAULT_D_C))
     d_attn = int(rcfg.d_attn) if int(rcfg.d_attn) > 0 else (512 if is_sr else ATG_DEFAULT_D_ATTN)
@@ -186,26 +191,28 @@ def _build_atg_model_cfg(rcfg: AtgSweepRunConfig) -> AtgRealHilbertConfig:
     mlp_d_hid = int(rcfg.mlp_d_hid) if int(rcfg.mlp_d_hid) > 0 else (1536 if is_h3 else ATG_DEFAULT_MLP_D_HID)
     n_ve = int(rcfg.num_ve_banks) if int(rcfg.num_ve_banks) > 0 else (8 if is_sr6 else 4)
     mtp_w = float(rcfg.mtp_weight) if float(rcfg.mtp_weight) >= 0.0 else (ATG_SR6_MTP_WEIGHT if rcfg.arm in ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split") else 0.0)
-    win_sz = SR7_LOCAL_WINDOW_SIZE if is_sr7 else ATG_DEFAULT_WINDOW_SIZE
-    n_kv = SR7_LOCAL_GQA_KV_HEADS if is_sr7 else 0
+    mtp_tau = float(rcfg.mtp_skip_tau) if float(rcfg.mtp_skip_tau) > 0.0 else (SR8A_TST_SWITCH_TAU if rcfg.arm == "sr8a_sr6b_tst_tau25" else ATG_SR6_MTP_SKIP_TAU)
+    win_sz = SR7_LOCAL_WINDOW_SIZE if is_sr7_trunk else ATG_DEFAULT_WINDOW_SIZE
+    n_kv = SR7_LOCAL_GQA_KV_HEADS if is_sr7_trunk else 0
     ro_cfg = Wave110CudaReadoutConfig(readout_mode="a2_s2", d_model_ri=2 * d_c, vocab_size=W110_CUDA_VALID_VOCAB, vocab_pad=W110_CUDA_VOCAB_PAD, tail_dim=d_c)
     return AtgRealHilbertConfig(
         arm=rcfg.arm, d_c=d_c, d_attn=d_attn, n_heads=n_heads, mlp_d_hid=mlp_d_hid, num_ve_banks=n_ve,
         window_size=win_sz, rope_base=float(rcfg.rope_base), vac_scale_override=float(rcfg.vac_scale_override),
         grad_checkpoint_blocks=bool(rcfg.grad_ckpt), sparse_num_rows=int(rcfg.sparse_num_rows),
-        sampled_switch_tau=float(rcfg.sampled_switch_tau), mtp_weight=mtp_w, mtp_skip_tau=float(rcfg.mtp_skip_tau),
+        sampled_switch_tau=float(rcfg.sampled_switch_tau), mtp_weight=mtp_w, mtp_skip_tau=mtp_tau,
         local_gqa_kv_heads=n_kv, readout_cfg=ro_cfg,
     )
 
 
 def _build_atg_optim_cfg(arm: str) -> Wave110CudaOptimConfig:
-    """Resolve `Wave110CudaOptimConfig` (`L0` + narrow-width boost for `SR-6*`, standard defaults otherwise)."""
+    """Resolve `Wave110CudaOptimConfig` (`L0` + narrow-width boost for `SR-6/7/8`, `1x` gate_proj LR for `SR-8b`)."""
     if arm in ATG_SR6_PARITY_ARMS:
         return Wave110CudaOptimConfig(
             muon_lr=ATG_SR6_L0_MUON_LR,
             adam_lr=ATG_SR6_L0_ADAM_LR,
             use_twin_rail_muon=True,
             allow_narrow_width_boost=True,
+            sparse_gate_1x_lr=(arm == "sr8b_sr7b_repaired_decoupled_cplm"),
         )
     return Wave110CudaOptimConfig(use_twin_rail_muon=(arm in ATG_TWIN_RAIL_ARMS))
 
@@ -384,7 +391,7 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         arm=rcfg.arm, d_c=128, d_attn=128, n_heads=4, num_layers=2, mlp_d_hid=384, num_ve_banks=2,
         max_seq_len=64, window_size=32, use_triton_attn=False,
         mtp_weight=(ATG_SR6_MTP_WEIGHT if rcfg.arm in ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split") else 0.0),
-        local_gqa_kv_heads=(SR7_LOCAL_GQA_KV_HEADS if rcfg.arm in SR7_ARMS else 0),
+        local_gqa_kv_heads=(SR7_LOCAL_GQA_KV_HEADS if rcfg.arm in SR7_SPLIT_SPARSE_ARMS else 0),
         readout_cfg=Wave110CudaReadoutConfig(d_model_ri=256, tail_dim=128, head_vocab=1024, num_clusters=8, cluster_cap=64, vocab_size=1500, vocab_pad=1536, chunk_tokens=64),
     )
     g4_m = init_atg_real_hilbert_model(g4_cfg, seed=rcfg.seed, device=dev)
@@ -444,12 +451,14 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         bos_leak = float(model.sparse_table.verify_bos_isolation(int(cfg.bos_token_id)))
         assert bos_leak == 0.0, f"Sparse <BOS> isolation violation: max_leak={bos_leak}"
         sparse_preflight = {"bos_max_leak": bos_leak, "opt_mode": model.sparse_table.opt_mode, **model.sparse_table.inspect_stats()}
+        if "sparse_table.gate_proj.weight" in opt.buckets:
+            sparse_preflight["gate_proj_bucket"] = opt.buckets["sparse_table.gate_proj.weight"]
     walsh_bos_leak: float | None = None
     if isinstance(model.copy_head, AtgWalsh4HCplmCopyHead):
         walsh_bos_leak = float(model.copy_head.verify_walsh_bos_isolation(int(cfg.bos_token_id)))
         assert walsh_bos_leak == 0.0, f"Walsh <BOS> isolation violation: max_leak={walsh_bos_leak}"
     tst_leak_audit: dict[str, float] | None = None
-    if cfg.arm == "sr7b_tst_s2_to_s1":
+    if cfg.arm in SR_TST_ARMS:
         tst_leak_audit = verify_tst_zero_target_leakage(model, int(cfg.bos_token_id))
         assert tst_leak_audit["tst_target_leak_max"] == 0.0, f"TST target leak: {tst_leak_audit}"
         assert tst_leak_audit["tst_bos_leak_max"] == 0.0, f"TST <BOS> leak: {tst_leak_audit}"
@@ -523,7 +532,7 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         model.readout.sampled_mode = True
         if model.mtp_unitary is not None:
             model.mtp_active = True
-        if cfg.arm == "sr7b_tst_s2_to_s1":
+        if cfg.arm in SR_TST_ARMS:
             model.tst_s2_active = True
     if sparse_preflight is not None and getattr(model, "sparse_table", None) is not None:
         sparse_preflight.update(model.sparse_table.inspect_stats())
@@ -712,7 +721,12 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             gn_grp = compute_group_grad_norms(model) if (step_idx == 1 or step_idx % 100 == 0) else None
             if gn_grp is not None:
                 grad_ratio_hist.append(gn_grp)
-            step_res = opt.step(lr_mult=float(lr_mult))
+            copy_lr_m = (
+                resolve_decoupled_copy_lr_mult(prog, float(cfg.mtp_skip_tau), SR8B_COPY_PLATEAU_END_TAU, ATG_SR_MIN_LR_MULT)
+                if cfg.arm == "sr8b_sr7b_repaired_decoupled_cplm"
+                else None
+            )
+            step_res = opt.step(lr_mult=float(lr_mult), copy_lr_mult=copy_lr_m)
             if model.sparse_table is not None:
                 base_sp_m = sched_mult if model.sparse_table.opt_mode == "raw_sgd" else float(lr_mult)
                 sp_lr_mult = max(float(rcfg.sparse_min_mult), base_sp_m) if prog >= ATG_WARMUP_FRAC else base_sp_m
@@ -731,9 +745,10 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             if step_idx > ATG_STEADY_SKIP_STEPS:
                 steady_tokens += step_toks
                 steady_wall_s += dt_s
-            if cfg.arm == "sr7b_tst_s2_to_s1" and 0.340 <= prog <= 0.375 and (step_idx % 5 == 0 or abs(prog - float(cfg.mtp_skip_tau)) < 0.004):
+            tau_sw = float(cfg.mtp_skip_tau)
+            if cfg.arm in SR_TST_ARMS and (tau_sw - 0.010) <= prog <= (tau_sw + 0.025) and (step_idx % 5 == 0 or abs(prog - tau_sw) < 0.004):
                 tst_trace.append({"event": "step", "step": step_idx, "tokens_M": round(tokens_seen / 1e6, 4), "prog": round(prog, 5), "s2": bool(model.tst_s2_active), "train_ce": round(loss_acc, 4), "gnorm": round(float(step_res.get("grad_norm", 0.0)), 4)})
-            if cfg.arm == "sr7b_tst_s2_to_s1" and (not model.tst_s2_active) and (not tst_post_rep_logged) and prog >= float(cfg.mtp_skip_tau) + 0.01:
+            if cfg.arm in SR_TST_ARMS and (not model.tst_s2_active) and (not tst_post_rep_logged) and prog >= tau_sw + 0.01:
                 model.eval()
                 p_rep = _evaluate_atg_rep64k(model, model.prepare_eval_readout(), seq_len, eval_bsz)
                 p_ema = _run_with_ema_weights_atg(model, ema, lambda: _evaluate_atg_rep64k(model, model.prepare_eval_readout(), seq_len, eval_bsz))
@@ -957,7 +972,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sampled-switch-tau", type=float, default=SR2_SAMPLED_SWITCH_TAU)
     p.add_argument("--sparse-min-mult", type=float, default=0.0)
     p.add_argument("--mtp-weight", type=float, default=-1.0)
-    p.add_argument("--mtp-skip-tau", type=float, default=ATG_SR6_MTP_SKIP_TAU)
+    p.add_argument("--mtp-skip-tau", type=float, default=-1.0)
     p.add_argument("--preflight", action="store_true")
     return p.parse_args()
 

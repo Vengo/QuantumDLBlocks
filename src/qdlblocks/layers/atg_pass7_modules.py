@@ -46,6 +46,11 @@ SR7_SAMPLED_SWITCH_TAU: float = 0.96
 SR7_LOCAL_WINDOW_SIZE: int = 256
 SR7_LOCAL_GQA_KV_HEADS: int = 2
 SR7_ARMS: tuple[str, ...] = ("sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+SR7_SPLIT_SPARSE_ARMS: tuple[str, ...] = ("sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8b_sr7b_repaired_decoupled_cplm")
+SR_TST_ARMS: tuple[str, ...] = ("sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+SR8_ARMS: tuple[str, ...] = ("sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+SR8A_TST_SWITCH_TAU: float = 0.25
+SR8B_COPY_PLATEAU_END_TAU: float = 0.50
 
 
 class AtgRealGQAProj(nn.Module):
@@ -500,7 +505,7 @@ def compute_sr7_analytical_gflops_per_tok(model: Any, seq_len: int) -> dict[str,
     tau_sw = float(cfg.sampled_switch_tau)
     ro_fwd = 2.0 * (tau_sw * float(SR2_SAMPLED_K) + (1.0 - tau_sw) * float(rc.vocab_pad)) * float(d_real)
 
-    if str(cfg.arm) == "sr7b_tst_s2_to_s1":
+    if str(cfg.arm) in SR_TST_ARMS:
         p1 = float(cfg.mtp_skip_tau)
         p2 = 1.0 - p1
         qkv_o_fwd = (p1 * 0.5 + p2) * qkv_o_s1
@@ -549,6 +554,21 @@ def collect_split_sparse_gate_diag(model: Any, x_val: Tensor, device: torch.devi
         model.train(was_train)
 
 
+def resolve_decoupled_copy_lr_mult(
+    prog: float,
+    start_tau: float = SR7_TST_SWITCH_TAU,
+    plateau_end: float = SR8B_COPY_PLATEAU_END_TAU,
+    min_mult: float = 0.10,
+) -> float | None:
+    """Decoupled `copy_head` LR multiplier for `SR-8b`: hold `1.0` over `[start_tau, plateau_end]`, then linear `1.0 -> min_mult`."""
+    if prog < float(start_tau):
+        return None
+    if prog <= float(plateau_end):
+        return 1.0
+    u = min(1.0, max(0.0, (prog - float(plateau_end)) / max(1.0e-6, 1.0 - float(plateau_end))))
+    return max(float(min_mult), 1.0 - (1.0 - float(min_mult)) * u)
+
+
 __all__ = [
     "SR7_ARMS",
     "SR7_INV_SQRT2",
@@ -557,13 +577,19 @@ __all__ = [
     "SR7_SAMPLED_SWITCH_TAU",
     "SR7_SPARSE_GATE_LO",
     "SR7_SPARSE_GATE_SPAN",
+    "SR7_SPLIT_SPARSE_ARMS",
     "SR7_TST_SWITCH_TAU",
+    "SR8A_TST_SWITCH_TAU",
+    "SR8B_COPY_PLATEAU_END_TAU",
+    "SR8_ARMS",
+    "SR_TST_ARMS",
     "AtgRealGQAProj",
     "AtgUncappedSplitGatedSparseTable",
     "apply_real_quadrature_j",
     "collect_split_sparse_gate_diag",
     "compute_sr7_analytical_gflops_per_tok",
     "pair_tst_s2_tensor",
+    "resolve_decoupled_copy_lr_mult",
     "slice_tst_s2_causal_targets",
     "verify_tst_zero_target_leakage",
 ]

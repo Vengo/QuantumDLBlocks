@@ -60,6 +60,8 @@ from qdlblocks.layers.atg_pass4_sparse import SR4_SPARSE_NUM_ROWS_4M, AtgZeroSta
 from qdlblocks.layers.atg_pass6_walsh_cplm import SR6_WALSH_DIM, AtgWalsh4HCplmCopyHead
 from qdlblocks.layers.atg_pass7_modules import (
     SR7_ARMS,
+    SR7_SPLIT_SPARSE_ARMS,
+    SR_TST_ARMS,
     AtgRealGQAProj,
     AtgUncappedSplitGatedSparseTable,
     compute_sr7_analytical_gflops_per_tok,
@@ -145,11 +147,11 @@ from qdlblocks.models.wave112_cuda_quantum_gpt import (
 # ==============================================================================
 # Top-of-File Named Constants (Rule 7 of docs/SCRIPT_BEST_PRACTICES.md)
 # ==============================================================================
-ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
-ATG_SPARSE_ARMS: tuple[str, ...] = ("sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
-ATG_RAW_SGD_SPARSE_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
-ATG_SAMPLED_FLAT_ARMS: tuple[str, ...] = ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
-ATG_WALSH_COPY_ARMS: tuple[str, ...] = ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
+ATG_VALID_ARMS: tuple[str, ...] = ("b2", "b1_poly", "b1_pure", "o26_readout", "c1_fd_bypass", "c2_gdn2", "d1_hadamard_keys", "d2_qv_gate", "e1_real_wy64", "e2_no_z_rmsnorm", "f1_bilinear_vres", "f2_e1_e2_stacked", "sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+ATG_SPARSE_ARMS: tuple[str, ...] = ("sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+ATG_RAW_SGD_SPARSE_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+ATG_SAMPLED_FLAT_ARMS: tuple[str, ...] = ("sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+ATG_WALSH_COPY_ARMS: tuple[str, ...] = ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
 ATG_MULTI_COPY_HEADS: dict[str, int] = {"sr3a_cplm_flat": 1, "sr3b_cplm2h_flat": 2, "sr4b_sparse_signtrick": 2, "sr4a_cplm4h_flat": 4, "sr5a_cplm4h_sparse": 4, "sr5b_8l768_h3_sparse": 4, "sr6a_parity_8l768": 4}
 ATG_D1_HADAMARD_ALPHA_INIT: float = 0.0
 ATG_D2_QV_GATE_BIAS_INIT: float = 2.0
@@ -600,7 +602,7 @@ class AtgRealHilbertGPT(nn.Module):
         self.read_in = _ReadInContainer(int(rc.vocab_pad), d_c, dt)
         sp_mode = "raw_sgd" if cfg.arm in ATG_RAW_SGD_SPARSE_ARMS else "sign_sgd"
         sp_rows = 4096 if int(rc.vocab_size) < 10_000 else int(cfg.sparse_num_rows)
-        if cfg.arm in SR7_ARMS:
+        if cfg.arm in SR7_SPLIT_SPARSE_ARMS:
             self.sparse_table: nn.Module | None = AtgUncappedSplitGatedSparseTable(2 * d_c, num_rows=sp_rows, dtype=dt)
         elif cfg.arm in ATG_SPARSE_ARMS:
             self.sparse_table = AtgZeroStateSignTrickSparseTable(2 * d_c, num_rows=sp_rows, dtype=dt, opt_mode=sp_mode)
@@ -636,10 +638,10 @@ class AtgRealHilbertGPT(nn.Module):
             self.copy_head = AtgMultiOffsetBornCopyHead(2 * d_c, n_copy_heads=ATG_MULTI_COPY_HEADS[cfg.arm], dtype=dt)
         else:
             self.copy_head = None
-        need_mtp = (cfg.arm == "sr7b_tst_s2_to_s1") or (cfg.arm in ATG_WALSH_COPY_ARMS and float(cfg.mtp_weight) > 0.0)
+        need_mtp = (cfg.arm in SR_TST_ARMS) or (cfg.arm in ATG_WALSH_COPY_ARMS and float(cfg.mtp_weight) > 0.0)
         self.mtp_unitary: _ComplexParamLinear | None = _ComplexParamLinear(d_c, d_c, dt) if need_mtp else None
         self.mtp_active: bool = self.mtp_unitary is not None
-        self.tst_s2_active: bool = cfg.arm == "sr7b_tst_s2_to_s1"
+        self.tst_s2_active: bool = cfg.arm in SR_TST_ARMS
         self.tst_s2_offset: int = 0
         if cfg.arm == "o26_readout":
             self.readout: nn.Module = AtgTiedHomodynePlusReadout(rc, dt)
@@ -875,7 +877,7 @@ class AtgRealHilbertGPT(nn.Module):
 
     def compute_analytical_gflops_per_tok(self, seq_len: int = ATG_DEFAULT_MAX_SEQ_LEN) -> dict[str, float]:
         """Compute exact `3×fwd` analytical GFLOPs/token across all dense stages (Guardrail #2)."""
-        if self.cfg.arm in SR7_ARMS:
+        if self.cfg.arm in SR7_SPLIT_SPARSE_ARMS or self.cfg.arm in SR_TST_ARMS:
             return compute_sr7_analytical_gflops_per_tok(self, seq_len)
         cfg, rc = self.cfg, self.cfg.readout_cfg
         n_l, d_real, d_attn, d_hid = int(cfg.num_layers), 2 * int(cfg.d_c), int(cfg.d_attn), int(cfg.mlp_d_hid)

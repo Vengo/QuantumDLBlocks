@@ -98,6 +98,7 @@ class Wave110CudaOptimConfig:
     rail_fast_weight: float = 0.4385
     rail_engage_step: int = 64
     allow_narrow_width_boost: bool = False
+    sparse_gate_1x_lr: bool = False
 
     def __post_init__(self) -> None:
         if str(self.wd_mode) not in W110_OPT_VALID_WD_MODES:
@@ -350,10 +351,15 @@ class Wave110CudaRiemannianOptimizer:
         self.model = model
         self.cfg = cfg if cfg is not None else Wave110CudaOptimConfig()
         self.buckets = partition_wave110_cuda_params(model)
+        if bool(self.cfg.sparse_gate_1x_lr):
+            for k_n in list(self.buckets.keys()):
+                if k_n.startswith("sparse_table.gate_proj."):
+                    self.buckets[k_n] = "mudd_gate"
         self.lrs = resolve_wave110_cuda_lrs(d_c, self.cfg)
         self.named_params: dict[str, nn.Parameter] = {n: p for n, p in model.named_parameters() if p.requires_grad}
 
         self.step_count: int = 0
+        self.copy_step_count: int = 0
         self.skipped_steps: int = 0
         self.muon_buf: dict[str, Tensor] = {}
         self.muon_slow_buf: dict[str, Tensor] = {}
@@ -429,6 +435,7 @@ class Wave110CudaRiemannianOptimizer:
         lr_mult: float = 1.0,
         lr_scales_5d: tuple[float, float, float, float, float] = (1.0, 1.0, 1.0, 1.0, 1.0),
         beta_mult: float = 1.0,
+        copy_lr_mult: float | None = None,
     ) -> dict[str, float | bool]:
         """Run one clipped, single-sync `isfinite`-guarded Riemannian `StiefelMuon` + Foreach AdamW step."""
         grads = [p.grad for p in self.named_params.values() if p.grad is not None]
@@ -448,16 +455,21 @@ class Wave110CudaRiemannianOptimizer:
             torch._foreach_mul_(grads, clip_lim / max(g_norm, 1.0e-12))
 
         self.step_count += 1
+        has_cp_g = any(p.grad is not None for n, p in self.named_params.items() if n.startswith("copy_head."))
+        if has_cp_g:
+            self.copy_step_count += 1
         step_f = float(self.step_count)
         frac = min(1.0, step_f / float(W110_OPT_MUON_MOMENTUM_WARMUP))
         mom = (1.0 - frac) * W110_OPT_MUON_MOMENTUM_INIT + frac * W110_OPT_MUON_MOMENTUM
         s_muon, s_phase, s_head, s_povm, s_scalar = lr_scales_5d
 
         lr_muon = self.lrs["muon_lr"] * float(lr_mult) * float(s_muon)
+        lr_muon_copy = (self.lrs["muon_lr"] * float(copy_lr_mult) * float(s_muon)) if (copy_lr_mult is not None) else None
+        copy_meta = (float(max(1, self.copy_step_count)), float(copy_lr_mult)) if (copy_lr_mult is not None and has_cp_g) else None
         self._step_complex_unitary(lr_muon, mom)
         self._step_complex_free(lr_muon, mom)
-        self._step_real_muon(lr_muon, mom)
-        self._step_adamw_foreach(step_f, float(lr_mult), (s_phase, s_head, s_povm, s_scalar), float(beta_mult))
+        self._step_real_muon(lr_muon, mom, lr_muon_copy=lr_muon_copy)
+        self._step_adamw_foreach(step_f, float(lr_mult), (s_phase, s_head, s_povm, s_scalar), float(beta_mult), copy_meta=copy_meta)
         return {"grad_norm": g_norm, "skipped": False}
 
     def _step_complex_unitary(self, lr_muon: float, mom: float) -> None:
@@ -554,7 +566,7 @@ class Wave110CudaRiemannianOptimizer:
                 pi.data.copy_(_apply_wd_step(pi.data, ui_i[0] if n_sl == 0 else ui_i, lr_step, wd, wd_mode))
                 off += k_sz
 
-    def _step_real_muon(self, lr_muon: float, mom: float) -> None:
+    def _step_real_muon(self, lr_muon: float, mom: float, lr_muon_copy: float | None = None) -> None:
         one_m, wd, wd_mode = 1.0 - mom, float(self.cfg.muon_wd), str(self.cfg.wd_mode)
         twin = bool(self.cfg.use_twin_rail_muon)
         b_fast, b_slow = float(self.cfg.rail_fast_beta), float(self.cfg.rail_slow_beta)
@@ -637,68 +649,102 @@ class Wave110CudaRiemannianOptimizer:
                     ui = ui.transpose(-2, -1)
                 p = self.named_params[name]
                 m_o, n_o = int(p.size(-2)), int(p.size(-1))
-                lr_step = lr_muon * math.sqrt(max(1.0, float(m_o) / float(max(1, n_o))))
+                lr_base = lr_muon_copy if (lr_muon_copy is not None and name.startswith("copy_head.")) else lr_muon
+                lr_step = lr_base * math.sqrt(max(1.0, float(m_o) / float(max(1, n_o))))
                 gate_t = self.muon_slow_buf[name] if twin else None
                 p.data.copy_(_apply_wd_step(p.data, ui[0] if n_sl == 0 else ui, lr_step, wd, wd_mode, gate_tensor=gate_t))
                 off += k_sz
 
+    def _run_adamw_group(
+        self,
+        names: list[str],
+        bkt: str,
+        lr_f: float,
+        wd_v: float,
+        bc_tuple: tuple[float, float],
+    ) -> None:
+        if lr_f <= 0.0:
+            return
+        b1, b2, eps = W110_OPT_ADAM_BETA1, W110_OPT_ADAM_BETA2, W110_OPT_ADAM_EPS
+        bc1, inv_s_bc2 = bc_tuple
+        wd_mode = str(self.cfg.wd_mode)
+        ps, gs, ms, vs = [], [], [], []
+        for n in names:
+            p = self.named_params[n]
+            if p.grad is not None:
+                ps.append(p.data)
+                gs.append(p.grad.float())
+                ms.append(self.adam_m[n])
+                vs.append(self.adam_v[n])
+        if not ps:
+            return
+        torch._foreach_mul_(ms, b1)
+        torch._foreach_add_(ms, gs, alpha=1.0 - b1)
+        torch._foreach_mul_(vs, b2)
+        torch._foreach_addcmul_(vs, gs, gs, value=1.0 - b2)
+        denoms = torch._foreach_sqrt(vs)
+        torch._foreach_mul_(denoms, inv_s_bc2)
+        torch._foreach_add_(denoms, eps)
+        upds = torch._foreach_div(ms, denoms)
+        step_sz = lr_f / bc1
+        if wd_v <= 0.0:
+            f32_p = [p for p in ps if p.dtype == torch.float32]
+            f32_u = [u for p, u in zip(ps, upds) if p.dtype == torch.float32]
+            if f32_p:
+                torch._foreach_add_(f32_p, f32_u, alpha=-step_sz)
+            for p, u in zip(ps, upds):
+                if p.dtype != torch.float32:
+                    p.copy_((p.float() - step_sz * u).to(p.dtype))
+        else:
+            for p, u in zip(ps, upds):
+                p.copy_(_apply_wd_step(p, u, step_sz, wd_v, wd_mode))
+        if bkt == "phase":
+            for p in ps:
+                p.copy_(torch.remainder(p.float() + math.pi, W110_OPT_TWO_PI) - math.pi)
+
     def _step_adamw_foreach(
-        self, step_f: float, lr_mult: float, scales: tuple[float, float, float, float], beta_mult: float
+        self,
+        step_f: float,
+        lr_mult: float,
+        scales: tuple[float, float, float, float],
+        beta_mult: float,
+        copy_meta: tuple[float, float] | None = None,
     ) -> None:
         s_phase, s_head, s_povm, s_scalar = scales
-        b1, b2, eps = W110_OPT_ADAM_BETA1, W110_OPT_ADAM_BETA2, W110_OPT_ADAM_EPS
+        b1, b2 = W110_OPT_ADAM_BETA1, W110_OPT_ADAM_BETA2
         bc1, bc2 = max(1.0 - (b1 ** step_f), 1.0e-12), max(1.0 - (b2 ** step_f), 1.0e-12)
-        inv_s_bc2 = 1.0 / math.sqrt(bc2)
-        wd_mode, head_wd = str(self.cfg.wd_mode), float(self.cfg.head_wd)
+        bc_main = (bc1, 1.0 / math.sqrt(bc2))
+        head_wd = float(self.cfg.head_wd)
 
-        lr_map = {
-            "phase": (self.lrs["phase"] * lr_mult * s_phase, 0.0),
-            "head_root": (self.lrs["head_root"] * lr_mult * s_head, head_wd),
-            "head_fine": (self.lrs["head_fine"] * lr_mult * s_head, head_wd),
-            "povm": (self.lrs["povm"] * lr_mult * s_povm, 0.0),
-            "mudd_gate": (self.lrs["mudd_gate"] * lr_mult * s_scalar, float(self.cfg.muon_wd)),
-            "scalar": (self.lrs["scalar"] * lr_mult * s_scalar, 0.0),
-            "beta": (self.lrs["beta"] * lr_mult * beta_mult * s_scalar, 0.0),
-            "coinc": (self.lrs["coinc"] * lr_mult * s_scalar, 0.0),
-            "attn_gamma": (self.lrs["attn_gamma"] * lr_mult * s_scalar, 0.0),
+        base_map = {
+            "phase": (self.lrs["phase"] * s_phase, 0.0),
+            "head_root": (self.lrs["head_root"] * s_head, head_wd),
+            "head_fine": (self.lrs["head_fine"] * s_head, head_wd),
+            "povm": (self.lrs["povm"] * s_povm, 0.0),
+            "mudd_gate": (self.lrs["mudd_gate"] * s_scalar, float(self.cfg.muon_wd)),
+            "scalar": (self.lrs["scalar"] * s_scalar, 0.0),
+            "beta": (self.lrs["beta"] * beta_mult * s_scalar, 0.0),
+            "coinc": (self.lrs["coinc"] * s_scalar, 0.0),
+            "attn_gamma": (self.lrs["attn_gamma"] * s_scalar, 0.0),
         }
+        bc_copy: tuple[float, float] | None = None
+        if copy_meta is not None:
+            cs_f = copy_meta[0]
+            bc_copy = (max(1.0 - (b1 ** cs_f), 1.0e-12), 1.0 / math.sqrt(max(1.0 - (b2 ** cs_f), 1.0e-12)))
         for bkt, names in self._adam_by_bkt.items():
-            lr_f, wd_v = lr_map[bkt]
-            if lr_f <= 0.0:
+            lr_base, wd_v = base_map[bkt]
+            if copy_meta is None:
+                self._run_adamw_group(names, bkt, lr_base * lr_mult, wd_v, bc_main)
                 continue
-            ps, gs, ms, vs = [], [], [], []
-            for n in names:
-                p = self.named_params[n]
-                if p.grad is not None:
-                    ps.append(p.data)
-                    gs.append(p.grad.float())
-                    ms.append(self.adam_m[n])
-                    vs.append(self.adam_v[n])
-            if not ps:
+            cp_names = [n for n in names if n.startswith("copy_head.")]
+            if not cp_names:
+                self._run_adamw_group(names, bkt, lr_base * lr_mult, wd_v, bc_main)
                 continue
-            torch._foreach_mul_(ms, b1)
-            torch._foreach_add_(ms, gs, alpha=1.0 - b1)
-            torch._foreach_mul_(vs, b2)
-            torch._foreach_addcmul_(vs, gs, gs, value=1.0 - b2)
-            denoms = torch._foreach_sqrt(vs)
-            torch._foreach_mul_(denoms, inv_s_bc2)
-            torch._foreach_add_(denoms, eps)
-            upds = torch._foreach_div(ms, denoms)
-            step_sz = lr_f / bc1
-            if wd_v <= 0.0:
-                f32_p = [p for p in ps if p.dtype == torch.float32]
-                f32_u = [u for p, u in zip(ps, upds) if p.dtype == torch.float32]
-                if f32_p:
-                    torch._foreach_add_(f32_p, f32_u, alpha=-step_sz)
-                for p, u in zip(ps, upds):
-                    if p.dtype != torch.float32:
-                        p.copy_((p.float() - step_sz * u).to(p.dtype))
-            else:
-                for p, u in zip(ps, upds):
-                    p.copy_(_apply_wd_step(p, u, step_sz, wd_v, wd_mode))
-            if bkt == "phase":
-                for p in ps:
-                    p.copy_(torch.remainder(p.float() + math.pi, W110_OPT_TWO_PI) - math.pi)
+            main_names = [n for n in names if not n.startswith("copy_head.")]
+            if main_names:
+                self._run_adamw_group(main_names, bkt, lr_base * lr_mult, wd_v, bc_main)
+            assert bc_copy is not None
+            self._run_adamw_group(cp_names, bkt, lr_base * copy_meta[1], wd_v, bc_copy)
 
 
 # ==============================================================================
