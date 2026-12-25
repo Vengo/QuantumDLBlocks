@@ -46,8 +46,8 @@ SR7_SAMPLED_SWITCH_TAU: float = 0.96
 SR7_LOCAL_WINDOW_SIZE: int = 256
 SR7_LOCAL_GQA_KV_HEADS: int = 2
 SR7_ARMS: tuple[str, ...] = ("sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1")
-SR7_SPLIT_SPARSE_ARMS: tuple[str, ...] = ("sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8b_sr7b_repaired_decoupled_cplm")
-SR_TST_ARMS: tuple[str, ...] = ("sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+SR7_SPLIT_SPARSE_ARMS: tuple[str, ...] = ("sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8b_sr7b_repaired_decoupled_cplm", "sr9b_tst_s2_active_cplm")
+SR_TST_ARMS: tuple[str, ...] = ("sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm", "sr9b_tst_s2_active_cplm")
 SR8_ARMS: tuple[str, ...] = ("sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
 SR8A_TST_SWITCH_TAU: float = 0.25
 SR8B_COPY_PLATEAU_END_TAU: float = 0.50
@@ -70,15 +70,20 @@ class AtgRealGQAProj(nn.Module):
         self.q_proj = nn.Parameter(torch.empty((self.d_attn, self.d_real), dtype=dtype))
         self.kv_proj = nn.Parameter(torch.empty((2, self.d_kv, self.d_real), dtype=dtype))
 
+    def project_raw(self, h: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Project `(q_flat [d_attn], k_flat [d_kv], v_flat [d_kv])` pre-`Canon-B` & pre-GQA repeat."""
+        dt = h.dtype
+        q_f = F.linear(h, self.q_proj.to(dt))
+        kv_f = F.linear(h, self.kv_proj.reshape(2 * self.d_kv, self.d_real).to(dt))
+        k_f, v_f = kv_f.split(self.d_kv, dim=-1)
+        return q_f, k_f, v_f
+
     def forward(self, h: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         bsz, seq_t, _ = h.shape
-        dt = h.dtype
-        q = F.linear(h, self.q_proj.to(dt)).reshape(bsz, seq_t, self.n_heads, self.d_real_h)
-        kv = F.linear(h, self.kv_proj.reshape(2 * self.d_kv, self.d_real).to(dt)).reshape(
-            bsz, seq_t, 2, self.n_kv_heads, self.d_real_h
-        )
-        k = kv[:, :, 0].repeat_interleave(self.g_rep, dim=2)
-        v = kv[:, :, 1].repeat_interleave(self.g_rep, dim=2)
+        q_f, k_f, v_f = self.project_raw(h)
+        q = q_f.reshape(bsz, seq_t, self.n_heads, self.d_real_h)
+        k = k_f.reshape(bsz, seq_t, self.n_kv_heads, self.d_real_h).repeat_interleave(self.g_rep, dim=2)
+        v = v_f.reshape(bsz, seq_t, self.n_kv_heads, self.d_real_h).repeat_interleave(self.g_rep, dim=2)
         return q, k, v
 
     @torch.no_grad()
@@ -502,6 +507,29 @@ def compute_sr7_analytical_gflops_per_tok(model: Any, seq_len: int) -> dict[str,
     n_ph_in = float(min(512, int(cfg.d_c)))
     n_ph_ve = float(min(int(cfg.ve_num_phases), d_attn // 2))
     lifts_fwd = 8.0 * n_ph_in * float(cfg.d_c) + float(cfg.num_ve_banks) * 8.0 * n_ph_ve * float(d_attn // 2)
+    if getattr(model.blocks["0"], "canon_a", None) is not None:
+        # Canon-A (L*d_real) + Canon-C (L*d_real) + Canon-E (d_real/2), k=4 -> 8 fwd FLOPs/channel/tok.
+        lifts_fwd += 8.0 * float(2 * n_l * d_real + (d_real // 2))
+    if getattr(model.blocks["0"], "canon_bq", None) is not None:
+        # Canon-B (Q: L*d_attn, K+V: 2*(n_loc*d_kv + n_glob*d_attn)) + Canon-D (L*d_hid) + Canon-E0 (d_real/2).
+        n_loc = sum(1 for w_sz in win_sched if w_sz > 0 and n_kv < n_h)
+        n_glob = n_l - n_loc
+        canon_b_ch = n_l * d_attn + 2 * (n_loc * d_kv + n_glob * d_attn)
+        lifts_fwd += 8.0 * float(canon_b_ch + n_l * d_hid + (d_real // 2))
+    g1_m = getattr(model.blocks["0"], "g1_attn_gate", None)
+    if g1_m is not None:
+        # G1 low-rank pre-W_o gate (`d_real -> r -> d_attn` across all L layers).
+        lifts_fwd += float(n_l) * 2.0 * float(g1_m.rank) * float(d_real + d_attn)
+    sp_m = getattr(model, "sparse_table", None)
+    if sp_m is not None and getattr(sp_m, "engram_proj_e0", None) is not None:
+        # W145 T1 3-depth full-proj Engram: W_e0/W_e2/W_e7 (`3 * 2 * 256 * 768` fwd -> `+0.00354 GF/tok` 3x).
+        lifts_fwd += sum(
+            2.0 * float(getattr(sp_m, nm).in_features) * float(getattr(sp_m, nm).out_features)
+            for nm in ("engram_proj_e0", "engram_proj_e2", "engram_proj_e7")
+        )
+    if model.copy_head is not None and getattr(model.copy_head, "canon_cq", None) is not None:
+        # SR-15b 4H Canon-Cq + Canon-Ck (`2 * 256d`, k=4 -> `+0.012 MF/tok` 3x).
+        lifts_fwd += 8.0 * float(model.copy_head.canon_cq.dim + model.copy_head.canon_ck.dim)
     tau_sw = float(cfg.sampled_switch_tau)
     ro_fwd = 2.0 * (tau_sw * float(SR2_SAMPLED_K) + (1.0 - tau_sw) * float(rc.vocab_pad)) * float(d_real)
 
@@ -510,8 +538,9 @@ def compute_sr7_analytical_gflops_per_tok(model: Any, seq_len: int) -> dict[str,
         p2 = 1.0 - p1
         qkv_o_fwd = (p1 * 0.5 + p2) * qkv_o_s1
         mlp_fwd = (p1 * 0.5 + p2) * mlp_s1
-        # During s=2: T_sup = T/2 and W_sup = W/2 -> 0.25x trunk attn core per real token; CPLM+Walsh off in Phase 1.
-        attn_fwd = (p1 * 0.25 + p2) * attn_core_s1 + p2 * cplm_s1
+        # During s=2: T_sup = T/2 and W_sup = W/2 -> 0.25x trunk attn core per real token; optional active s=2 4H CPLM in SR-9b.
+        s2_cplm = p1 * n_ch * (2.0 * float(d_real) * float(SR2_COPY_DIM) + 0.25 * float(seq_len) * float(SR2_COPY_DIM)) if str(cfg.arm) == "sr9b_tst_s2_active_cplm" else 0.0
+        attn_fwd = (p1 * 0.25 + p2) * attn_core_s1 + p2 * cplm_s1 + s2_cplm
         walsh_fwd = p2 * walsh_s1
         # Readout is 1.0x per real token in both phases (T/2 primary + T/2 mtp_unitary in s=2); only mtp_unitary linear is extra.
         mtp_fwd = p1 * 0.5 * (8.0 * float(cfg.d_c * cfg.d_c))

@@ -561,7 +561,13 @@ _s2_ht_sampled_slice_per_tok_compiled = torch.compile(_s2_ht_sampled_slice_per_t
 class AtgSampledFlatHomodyneReadout(nn.Module):
     """Native PyTorch/Triton Horvitz-Thompson Sampled (`K=4096`) -> Full (`50,304`) `flat_homodyne` Born readout."""
 
-    def __init__(self, rc: Wave110CudaReadoutConfig, dtype: torch.dtype, k_sample: int = SR2_SAMPLED_K) -> None:
+    def __init__(
+        self,
+        rc: Wave110CudaReadoutConfig,
+        dtype: torch.dtype,
+        k_sample: int = SR2_SAMPLED_K,
+        use_born_sharpness: bool = False,
+    ) -> None:
         super().__init__()
         self.rc = rc
         self.d_ri = int(rc.d_model_ri)
@@ -570,6 +576,7 @@ class AtgSampledFlatHomodyneReadout(nn.Module):
         self.k_sample = min(int(k_sample), self.valid_vocab)
         self.slice_tokens = min(int(rc.chunk_tokens), OP26_HPLUS_SLICE_TOKENS)
         self.sampled_mode: bool = True
+        self.use_born_sharpness: bool = bool(use_born_sharpness)
 
         self.b_raw = nn.Parameter(torch.zeros((), dtype=torch.float32))
         self.lo_bias = nn.Parameter(torch.zeros((), dtype=torch.float32))
@@ -578,6 +585,20 @@ class AtgSampledFlatHomodyneReadout(nn.Module):
         self.lo_proj = nn.Linear(self.d_ri, 1, bias=False, dtype=dtype)
         self.w_vocab = nn.Parameter(torch.empty((self.vocab_pad, self.d_ri), dtype=dtype))
         self.povm_theta = nn.Parameter(torch.zeros((self.valid_vocab,), dtype=torch.float32))
+        self.sharpness_proj: nn.Linear | None = None
+        if self.use_born_sharpness:
+            self.sharpness_proj = nn.Linear(self.d_ri, 1, bias=True, dtype=torch.float32)
+            with torch.no_grad():
+                self.sharpness_proj.weight.zero_()
+                self.sharpness_proj.bias.fill_(-6.0)
+
+    def compute_gamma_sharp(self, z_flat: Tensor) -> Tensor:
+        """Per-token Bounded Rational Born Sharpness `γ(h) = 4.0 * rat_sig(W_γ @ rms_norm(h) + b_γ)` (`W145 T3_B`)."""
+        assert self.sharpness_proj is not None
+        zf = z_flat.float()
+        h_rms = zf * torch.rsqrt((zf * zf).mean(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)
+        u_g = torch.nn.functional.linear(h_rms, self.sharpness_proj.weight.float(), self.sharpness_proj.bias.float()).squeeze(-1)
+        return 4.0 * rational_sigmoid_01_torch(u_g)
 
     def _compute_ctrl_and_scalars(self, z_flat: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         rc = self.rc
@@ -660,6 +681,7 @@ class AtgSampledFlatHomodyneReadout(nn.Module):
         t_flat = targets.reshape(-1).to(torch.long)
         valid_tok = (t_flat >= 0) & (t_flat < self.valid_vocab)
         s_row, d_row, gamma_c, povm_w = self._compute_ctrl_and_scalars(z_flat)
+        g_sh = self.compute_gamma_sharp(z_flat) if self.sharpness_proj is not None else None
         use_sampled = (not bool(eval_mode)) and (bool(self.sampled_mode) or int(k_override) > 0)
         if use_sampled:
             k_sz = int(k_override) if int(k_override) > 0 else self.k_sample
@@ -668,19 +690,34 @@ class AtgSampledFlatHomodyneReadout(nn.Module):
             can_c = bool(z_flat.is_cuda and z_flat.dtype != torch.float64 and (not torch.compiler.is_compiling()) and torch._C._len_torch_dispatch_stack() == 0)
             nll_parts: list[Tensor] = []
             p_parts: list[Tensor] = []
+            if g_sh is not None:
+                from qdlblocks.layers.atg_pass15_modules import (
+                    _s2_ht_sampled_sharp_per_tok_compiled,
+                    _s2_ht_sampled_sharp_per_tok_eager,
+                )
             for s0 in range(0, n_tok, sl_sz):
                 s1 = min(n_tok, s0 + sl_sz)
                 cand_ids, ht_mult, local_t = self._sample_ht_candidates(t_flat[s0:s1], povm_w, k_sz)
                 w_sub = self._row_norm(self.w_vocab[cand_ids], z_flat.dtype)
                 povm_sub = povm_w[cand_ids]
-                fn = _s2_ht_sampled_slice_per_tok_compiled if (can_c and (s1 - s0) == sl_sz and k_sz == self.k_sample) else _s2_ht_sampled_slice_per_tok_eager
-                ns, ps = fn(z_flat[s0:s1], w_sub, s_row[s0:s1], d_row[s0:s1], gamma_c, povm_sub, ht_mult, local_t)
+                if g_sh is not None:
+                    fn_sh = _s2_ht_sampled_sharp_per_tok_compiled if (can_c and (s1 - s0) == sl_sz and k_sz == self.k_sample) else _s2_ht_sampled_sharp_per_tok_eager
+                    sdg_s = torch.stack((s_row[s0:s1], d_row[s0:s1], g_sh[s0:s1]), dim=0)
+                    ns, ps = fn_sh(z_flat[s0:s1], w_sub, sdg_s, gamma_c, povm_sub, ht_mult, local_t)
+                else:
+                    fn = _s2_ht_sampled_slice_per_tok_compiled if (can_c and (s1 - s0) == sl_sz and k_sz == self.k_sample) else _s2_ht_sampled_slice_per_tok_eager
+                    ns, ps = fn(z_flat[s0:s1], w_sub, s_row[s0:s1], d_row[s0:s1], gamma_c, povm_sub, ht_mult, local_t)
                 nll_parts.append(ns)
                 p_parts.append(ps)
             return torch.cat(nll_parts, dim=0), torch.cat(p_parts, dim=0), valid_tok
 
         w_norm = self._row_norm(self.w_vocab, z_flat.dtype)
         meta = _S2FlatCEMeta(slice_tokens=self.slice_tokens, valid_vocab=self.valid_vocab, save_scores_bf16=True, bf16_grad_w_accum=True)
+        if g_sh is not None:
+            from qdlblocks.layers.atg_pass15_modules import _FastS2FlatSharpPerTokCEFn
+
+            nll_all, p_det = _FastS2FlatSharpPerTokCEFn.apply(z_flat, w_norm, torch.stack((s_row, d_row, g_sh), dim=0), gamma_c, povm_w, t_flat, meta)
+            return nll_all, p_det, valid_tok
         nll_all, p_det = _FastS2FlatPerTokCEFn.apply(z_flat, w_norm, torch.stack((s_row, d_row), dim=0), gamma_c, povm_w, t_flat, meta)
         return nll_all, p_det, valid_tok
 

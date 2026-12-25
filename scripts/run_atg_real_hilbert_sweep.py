@@ -82,6 +82,34 @@ from qdlblocks.layers.atg_pass7_modules import (  # noqa: E402
     resolve_decoupled_copy_lr_mult,
     verify_tst_zero_target_leakage,
 )
+from qdlblocks.layers.atg_pass9_modules import (  # noqa: E402
+    SR9_ARMS,
+    SR10_ARMS,
+    AtgEngramL2FourOrderSparseTable,
+    collect_engram4_gate_diag,
+    verify_tst_cplm_zero_target_leakage,
+)
+from qdlblocks.layers.atg_pass11_modules import (  # noqa: E402
+    SR13_ARMS,
+    SR15_ARMS,
+    SR_CANON_ARMS,
+    build_sr_pass11_13_optim_cfg,
+    collect_canon_and_weight_rms_diag,
+    collect_g1_attn_gate_diag,
+    collect_legacy_sr2a_copy_diag,
+    collect_resformer_v0_diag,
+    summarize_aux_and_grad_diag,
+    verify_model_canon_bos_isolation,
+)
+from qdlblocks.layers.atg_pass15_carry_eval import (  # noqa: E402
+    evaluate_official_10m_atg_carry_kv,
+    verify_carry_kv_2x128_vs_1x256_parity,
+)
+from qdlblocks.layers.atg_pass15_modules import (  # noqa: E402
+    AtgEngram3DepthFullProjSparseTable,
+    collect_born_sharpness_diag,
+    collect_engram3d_gate_diag,
+)
 from qdlblocks.layers.atg_speedrun_blocks import (  # noqa: E402
     check_real_kernel_parity,
     measure_mudd_rms_ratios,
@@ -139,9 +167,9 @@ ATG_SR_MIN_LR_MULT: float = 0.10
 ATG_BRAMP_TO_32K_FRAC: float = 0.20
 ATG_BRAMP_TO_64K_FRAC: float = 0.45
 ATG_STEADY_SKIP_STEPS: int = 8
-ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
-ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
-ATG_SR6_PARITY_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm")
+ATG_SPEEDRUN_ARMS: tuple[str, ...] = ("sr0_c2_nowy", "sr1_mudd_anvil2", "sr1a_anvil2", "sr1b_mudd_norm", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm", "sr9a_w138_m1_engram_l2", "sr9b_tst_s2_active_cplm") + SR10_ARMS + SR_CANON_ARMS
+ATG_TWIN_RAIL_ARMS: tuple[str, ...] = ("sr1_mudd_anvil2", "sr1a_anvil2", "sr2a_cplm_copy", "sr2b_sampled_flat", "sr3a_cplm_flat", "sr3b_cplm2h_flat", "sr4a_cplm4h_flat", "sr4b_sparse_signtrick", "sr5a_cplm4h_sparse", "sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm", "sr9a_w138_m1_engram_l2", "sr9b_tst_s2_active_cplm") + SR10_ARMS + SR_CANON_ARMS
+ATG_SR6_PARITY_ARMS: tuple[str, ...] = ("sr6a_parity_8l768", "sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr7b_tst_s2_to_s1", "sr8a_sr6b_tst_tau25", "sr8b_sr7b_repaired_decoupled_cplm", "sr9a_w138_m1_engram_l2", "sr9b_tst_s2_active_cplm") + SR10_ARMS + SR_CANON_ARMS
 ATG_SR6_L0_MUON_LR: float = 0.015
 ATG_SR6_L0_ADAM_LR: float = 0.00045
 ATG_SR6_MTP_WEIGHT: float = 0.20
@@ -180,17 +208,17 @@ class AtgSweepRunConfig:
 
 
 def _build_atg_model_cfg(rcfg: AtgSweepRunConfig) -> AtgRealHilbertConfig:
-    """Resolve `AtgRealHilbertConfig` with Wave 127/133/134/136/138 speedrun defaults."""
+    """Resolve `AtgRealHilbertConfig` with Wave 127/133/134/136/138/139 speedrun defaults."""
     is_sr = rcfg.arm in ATG_SPEEDRUN_ARMS
-    is_sr7_trunk = rcfg.arm in SR7_SPLIT_SPARSE_ARMS
-    is_h3 = rcfg.arm in ("sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity") or is_sr7_trunk or rcfg.arm in SR_TST_ARMS
+    is_sr7_trunk = (rcfg.arm in SR7_SPLIT_SPARSE_ARMS) or (rcfg.arm in ("sr9a_w138_m1_engram_l2", "sr10a_engram_l2_n1_rms_gqa256") + SR_CANON_ARMS)
+    is_h3 = rcfg.arm in ("sr5b_8l768_h3_sparse", "sr6a_parity_8l768", "sr6b_w134_full_parity", "sr10b_sr6b_trunk_engram_l2_n1") or is_sr7_trunk or rcfg.arm in SR_TST_ARMS
     is_sr6 = rcfg.arm in ATG_SR6_PARITY_ARMS
     d_c = int(rcfg.d_c) if int(rcfg.d_c) > 0 else (384 if is_h3 else (512 if is_sr else ATG_DEFAULT_D_C))
     d_attn = int(rcfg.d_attn) if int(rcfg.d_attn) > 0 else (512 if is_sr else ATG_DEFAULT_D_ATTN)
     n_heads = int(rcfg.n_heads) if int(rcfg.n_heads) > 0 else (4 if is_sr else ATG_DEFAULT_N_HEADS)
     mlp_d_hid = int(rcfg.mlp_d_hid) if int(rcfg.mlp_d_hid) > 0 else (1536 if is_h3 else ATG_DEFAULT_MLP_D_HID)
     n_ve = int(rcfg.num_ve_banks) if int(rcfg.num_ve_banks) > 0 else (8 if is_sr6 else 4)
-    mtp_w = float(rcfg.mtp_weight) if float(rcfg.mtp_weight) >= 0.0 else (ATG_SR6_MTP_WEIGHT if rcfg.arm in ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split") else 0.0)
+    mtp_w = float(rcfg.mtp_weight) if float(rcfg.mtp_weight) >= 0.0 else (ATG_SR6_MTP_WEIGHT if rcfg.arm in ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr9a_w138_m1_engram_l2") + SR10_ARMS + SR_CANON_ARMS else 0.0)
     mtp_tau = float(rcfg.mtp_skip_tau) if float(rcfg.mtp_skip_tau) > 0.0 else (SR8A_TST_SWITCH_TAU if rcfg.arm == "sr8a_sr6b_tst_tau25" else ATG_SR6_MTP_SKIP_TAU)
     win_sz = SR7_LOCAL_WINDOW_SIZE if is_sr7_trunk else ATG_DEFAULT_WINDOW_SIZE
     n_kv = SR7_LOCAL_GQA_KV_HEADS if is_sr7_trunk else 0
@@ -205,14 +233,14 @@ def _build_atg_model_cfg(rcfg: AtgSweepRunConfig) -> AtgRealHilbertConfig:
 
 
 def _build_atg_optim_cfg(arm: str) -> Wave110CudaOptimConfig:
-    """Resolve `Wave110CudaOptimConfig` (`L0` + narrow-width boost for `SR-6/7/8`, `1x` gate_proj LR for `SR-8b`)."""
+    """Resolve `Wave110CudaOptimConfig` (`L0` + narrow-width boost for `SR-6..13`, Update-Cautious WD for `SR-11..13`)."""
+    p11_13 = build_sr_pass11_13_optim_cfg(arm, ATG_SR6_L0_MUON_LR, ATG_SR6_L0_ADAM_LR)
+    if p11_13 is not None:
+        return p11_13
     if arm in ATG_SR6_PARITY_ARMS:
         return Wave110CudaOptimConfig(
-            muon_lr=ATG_SR6_L0_MUON_LR,
-            adam_lr=ATG_SR6_L0_ADAM_LR,
-            use_twin_rail_muon=True,
-            allow_narrow_width_boost=True,
-            sparse_gate_1x_lr=(arm == "sr8b_sr7b_repaired_decoupled_cplm"),
+            muon_lr=ATG_SR6_L0_MUON_LR, adam_lr=ATG_SR6_L0_ADAM_LR, use_twin_rail_muon=True, allow_narrow_width_boost=True,
+            sparse_gate_1x_lr=(arm in ("sr8b_sr7b_repaired_decoupled_cplm", "sr9a_w138_m1_engram_l2", "sr9b_tst_s2_active_cplm") + SR10_ARMS),
         )
     return Wave110CudaOptimConfig(use_twin_rail_muon=(arm in ATG_TWIN_RAIL_ARMS))
 
@@ -390,8 +418,8 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     g4_cfg = AtgRealHilbertConfig(
         arm=rcfg.arm, d_c=128, d_attn=128, n_heads=4, num_layers=2, mlp_d_hid=384, num_ve_banks=2,
         max_seq_len=64, window_size=32, use_triton_attn=False,
-        mtp_weight=(ATG_SR6_MTP_WEIGHT if rcfg.arm in ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split") else 0.0),
-        local_gqa_kv_heads=(SR7_LOCAL_GQA_KV_HEADS if rcfg.arm in SR7_SPLIT_SPARSE_ARMS else 0),
+        mtp_weight=(ATG_SR6_MTP_WEIGHT if rcfg.arm in ("sr6b_w134_full_parity", "sr7a_w136_k1_sssl_gqa_split", "sr9a_w138_m1_engram_l2") + SR10_ARMS + SR_CANON_ARMS else 0.0),
+        local_gqa_kv_heads=(SR7_LOCAL_GQA_KV_HEADS if (rcfg.arm in SR7_SPLIT_SPARSE_ARMS or rcfg.arm in ("sr9a_w138_m1_engram_l2", "sr10a_engram_l2_n1_rms_gqa256") + SR_CANON_ARMS) else 0),
         readout_cfg=Wave110CudaReadoutConfig(d_model_ri=256, tail_dim=128, head_vocab=1024, num_clusters=8, cluster_cap=64, vocab_size=1500, vocab_pad=1536, chunk_tokens=64),
     )
     g4_m = init_atg_real_hilbert_model(g4_cfg, seed=rcfg.seed, device=dev)
@@ -453,16 +481,45 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         sparse_preflight = {"bos_max_leak": bos_leak, "opt_mode": model.sparse_table.opt_mode, **model.sparse_table.inspect_stats()}
         if "sparse_table.gate_proj.weight" in opt.buckets:
             sparse_preflight["gate_proj_bucket"] = opt.buckets["sparse_table.gate_proj.weight"]
+        if "sparse_table.gate_proj_x0.weight" in opt.buckets:
+            sparse_preflight["gate_proj_x0_bucket"] = opt.buckets["sparse_table.gate_proj_x0.weight"]
+            sparse_preflight["gate_proj_l2_bucket"] = opt.buckets["sparse_table.gate_proj_l2.weight"]
     walsh_bos_leak: float | None = None
     if isinstance(model.copy_head, AtgWalsh4HCplmCopyHead):
         walsh_bos_leak = float(model.copy_head.verify_walsh_bos_isolation(int(cfg.bos_token_id)))
         assert walsh_bos_leak == 0.0, f"Walsh <BOS> isolation violation: max_leak={walsh_bos_leak}"
+    canon_audit: dict[str, Any] | None = None
+    if cfg.arm in SR_CANON_ARMS:
+        canon_audit = verify_model_canon_bos_isolation(model, int(cfg.bos_token_id))
+        assert canon_audit["canon_bos_leak_max"] == 0.0, f"Canon <BOS> leak: {canon_audit}"
+        canon_audit["canon_bucket"] = opt.buckets.get("blocks.0.canon_a.weight")
+        canon_audit["canon_e_bucket"] = opt.buckets.get("sparse_table.canon_e.weight")
+        canon_audit["use_update_cautious_wd"] = bool(opt.cfg.use_update_cautious_wd)
+        canon_audit["muon_wd"] = float(opt.cfg.muon_wd)
+        canon_audit["head_wd"] = float(opt.cfg.head_wd)
+        canon_audit["phase_wd"] = float(opt.cfg.phase_wd)
+        canon_audit["sparse_gate_wd"] = float(opt.cfg.sparse_gate_wd)
     tst_leak_audit: dict[str, float] | None = None
     if cfg.arm in SR_TST_ARMS:
         tst_leak_audit = verify_tst_zero_target_leakage(model, int(cfg.bos_token_id))
         assert tst_leak_audit["tst_target_leak_max"] == 0.0, f"TST target leak: {tst_leak_audit}"
         assert tst_leak_audit["tst_bos_leak_max"] == 0.0, f"TST <BOS> leak: {tst_leak_audit}"
+        if cfg.arm == "sr9b_tst_s2_active_cplm":
+            cplm_leak = verify_tst_cplm_zero_target_leakage(model, int(cfg.bos_token_id))
+            assert cplm_leak["tst_cplm_target_leak_max"] == 0.0, f"TST CPLM target leak: {cplm_leak}"
+            assert cplm_leak["tst_cplm_gate_leak_max"] == 0.0, f"TST CPLM gate leak: {cplm_leak}"
+            tst_leak_audit.update(cplm_leak)
 
+    if cfg.arm in SR15_ARMS:
+        carry_par = verify_carry_kv_2x128_vs_1x256_parity(model, int(cfg.bos_token_id))
+        assert carry_par["carry_2x128_vs_1x256_nll_mean_diff"] < 2.0e-5, f"carry_kv mean parity failed: {carry_par}"
+        assert carry_par["carry_2x128_vs_1x256_nll_max_diff"] < 5.0e-5, f"carry_kv max parity failed: {carry_par}"
+        assert carry_par["carry_2x128_vs_1x256_xc_max_diff"] < 2.0e-5, f"carry_kv xc parity failed: {carry_par}"
+        assert carry_par["carry_1x256_vs_std_ce_diff"] < 2.0e-5, f"carry_kv std parity failed: {carry_par}"
+        if canon_audit is not None:
+            canon_audit["carry_kv_parity"] = carry_par
+            canon_audit["engram_proj_bucket"] = opt.buckets.get("sparse_table.engram_proj_e0.weight")
+            canon_audit["sharpness_bucket"] = opt.buckets.get("readout.sharpness_proj.weight")
     model.enable_compiled_blocks(dynamic=False)
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
@@ -568,6 +625,7 @@ def run_preflight(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         "full50k_ga4_peak_vram_gib": full50k_peak_gib,
         "full50k_ga4_tok_per_s": full50k_ga4_tok_s,
         "walsh_bos_max_leak": walsh_bos_leak,
+        "canon_preflight_audit": canon_audit,
         "tst_leak_audit": tst_leak_audit,
         "resolved_optim_lrs": opt.lrs,
         "sparse_table_preflight": sparse_preflight,
@@ -593,7 +651,10 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
     model = init_atg_real_hilbert_model(cfg, seed=int(rcfg.seed), device=dev)
     opt = Wave110CudaRiemannianOptimizer(model, d_c=int(cfg.d_c), cfg=_build_atg_optim_cfg(cfg.arm))
     ema = Wave110CudaAsyncManifoldEma(horizon_tokens=W110_OPT_EMA_HORIZON_TOKENS, update_every_tokens=W110_OPT_EMA_UPDATE_TOKENS)
-    tail_ema_seeded = False
+    ema85 = Wave110CudaAsyncManifoldEma(horizon_tokens=8_388_608, update_every_tokens=1_048_576) if cfg.arm in SR13_ARMS else None
+    tail_ema_seeded, tail_ema85_seeded = False, False
+    cwd_step500_diag: dict[str, Any] | None = None
+    cwd_final_diag: dict[str, Any] | None = None
     counts = model.count_params_breakdown()
     gflops = model.compute_analytical_gflops_per_tok(ATG_DEFAULT_MAX_SEQ_LEN)
 
@@ -677,6 +738,11 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                 ema.maybe_update(model, 0, force=True)
                 tail_ema_seeded = True
                 print(f"[{resolved_key}][TAIL EMA SEEDED @ {tokens_seen/1e6:.2f}M] prog={prog:.3f}", flush=True)
+            if ema85 is not None and (not tail_ema85_seeded) and prog >= 0.85:
+                ema85.reset(horizon_tokens=8_388_608, update_every_tokens=1_048_576)
+                ema85.maybe_update(model, 0, force=True)
+                tail_ema85_seeded = True
+                print(f"[{resolved_key}][TAIL EMA85 SEEDED @ {tokens_seen/1e6:.2f}M] prog={prog:.3f}", flush=True)
             if isinstance(model.readout, AtgSampledFlatHomodyneReadout) and (not full_ro_switched) and prog >= float(cfg.sampled_switch_tau):
                 model.readout.sampled_mode = False
                 full_ro_switched = True
@@ -726,7 +792,14 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                 if cfg.arm == "sr8b_sr7b_repaired_decoupled_cplm"
                 else None
             )
-            step_res = opt.step(lr_mult=float(lr_mult), copy_lr_mult=copy_lr_m)
+            cwd_probe = bool(cfg.arm in SR13_ARMS) and (step_idx in (499, 500) or (tokens_seen + 2 * step_toks) >= int(rcfg.target_tokens))
+            step_res = opt.step(lr_mult=float(lr_mult), copy_lr_mult=copy_lr_m, capture_cwd_diag=cwd_probe)
+            if cwd_probe and step_idx == 500:
+                cwd_step500_diag = opt.summarize_and_clear_cwd_probe()
+                print(f"[{resolved_key}][CWD MASK @ STEP 500] {cwd_step500_diag}", flush=True)
+            elif cwd_probe and (tokens_seen + step_toks) >= int(rcfg.target_tokens):
+                cwd_final_diag = opt.summarize_and_clear_cwd_probe()
+                print(f"[{resolved_key}][CWD MASK @ FINAL] {cwd_final_diag}", flush=True)
             if model.sparse_table is not None:
                 base_sp_m = sched_mult if model.sparse_table.opt_mode == "raw_sgd" else float(lr_mult)
                 sp_lr_mult = max(float(rcfg.sparse_min_mult), base_sp_m) if prog >= ATG_WARMUP_FRAC else base_sp_m
@@ -735,6 +808,8 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                     step500_sparse_diag = model.sparse_table.inspect_stats()
                     print(f"[{resolved_key}][SPARSE @ STEP 500] {step500_sparse_diag}", flush=True)
             ema.maybe_update(model, step_toks)
+            if ema85 is not None and tail_ema85_seeded:
+                ema85.maybe_update(model, step_toks)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             dt_s = max(1.0e-6, time.perf_counter() - t0)
@@ -785,6 +860,10 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
                     ema_off = _run_with_ema_weights_atg(
                         model, ema, lambda: _evaluate_atg_official_10m(model, model.prepare_eval_readout(), eval_cfg)
                     )
+                    if is_final and cfg.arm in SR15_ARMS:
+                        ema_carry = _run_with_ema_weights_atg(
+                            model, ema, lambda: evaluate_official_10m_atg_carry_kv(model, model.prepare_eval_readout(), eval_cfg)
+                        )
                 mb_rec = {
                     "tag": f"tok{m_int}M",
                     "step": step_idx,
@@ -812,17 +891,7 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         mfu_pct = 100.0 * (steady_tps * gflops["total_gf"] / 1000.0) / ATG_RTX3090_PEAK_BF16_TF
         peak_gib = float(torch.cuda.max_memory_allocated(dev)) / S3_GIB_DIVISOR if dev.type == "cuda" else 0.0
         last_m = milestones[-1]
-        bv_diag: dict[str, Any] = {}
-        for l_i in range(int(cfg.num_layers)):
-            bv_p = getattr(model.blocks[str(l_i)], "bilinear_v_gamma", None)
-            if bv_p is not None:
-                vals = bv_p.detach().float().cpu().tolist()
-                bv_diag[f"L{l_i}"] = {
-                    "abs_mean": round(sum(abs(x) for x in vals) / max(1, len(vals)), 5),
-                    "min": round(min(vals), 5),
-                    "max": round(max(vals), 5),
-                    "values": [round(x, 5) for x in vals],
-                }
+        bv_diag, gn_bal = summarize_aux_and_grad_diag(model, grad_ratio_hist)
         mudd_diag: dict[str, Any] = {}
         if model.mudd_skips is not None:
             model.eval()
@@ -837,51 +906,34 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         cal_audit_raw: dict[str, Any] | None = None
         cal_audit_ema: dict[str, Any] | None = None
         split_gate_diag: dict[str, float] | None = None
+        g1_gate_diag: dict[str, Any] | None = None
+        born_sharp_diag: dict[str, float] | None = None
         if isinstance(model.copy_head, (AtgMultiOffsetBornCopyHead, AtgWalsh4HCplmCopyHead)):
             x_v, y_v = load_representative_shard0_64k_eval_pack(seq_len=seq_len)
             cal_audit_raw = run_pass3_calibration_audit(model, x_v, y_v, batch_size=eval_bsz, device=dev)
             cal_audit_ema = _run_with_ema_weights_atg(model, ema, lambda: run_pass3_calibration_audit(model, x_v, y_v, batch_size=eval_bsz, device=dev))
             copy_diag = cal_audit_ema["copy_head_diag"]
-            split_gate_diag = collect_split_sparse_gate_diag(model, x_v, dev)
+            split_gate_diag = (
+                collect_engram3d_gate_diag(model, x_v, dev)
+                if isinstance(model.sparse_table, AtgEngram3DepthFullProjSparseTable)
+                else (
+                    collect_engram4_gate_diag(model, x_v, dev)
+                    if isinstance(model.sparse_table, AtgEngramL2FourOrderSparseTable)
+                    else collect_split_sparse_gate_diag(model, x_v, dev)
+                )
+            )
+            g1_gate_diag = _run_with_ema_weights_atg(model, ema, lambda: collect_g1_attn_gate_diag(model, x_v, dev))
+            born_sharp_diag = _run_with_ema_weights_atg(model, ema, lambda: collect_born_sharpness_diag(model, x_v, dev))
         elif model.copy_head is not None:
-            model.eval()
-            ro_d = model.prepare_eval_readout()
             x_v, y_v = load_representative_shard0_64k_eval_pack(seq_len=seq_len)
-            acc_c = {"nll_sum": 0.0, "vocab_nll_sum": 0.0, "hit_nll_sum": 0.0, "hit_vocab_nll_sum": 0.0, "n_valid": 0, "n_in_ctx": 0, "g_sum": 0.0, "g_max": 0.0}
-            with torch.no_grad():
-                for b0 in range(0, int(x_v.size(0)), eval_bsz):
-                    xb_d = x_v[b0 : b0 + eval_bsz].to(device=dev, dtype=torch.long).clamp(0, 50256)
-                    yb_d = y_v[b0 : b0 + eval_bsz].to(device=dev, dtype=torch.long).clamp(0, 50256)
-                    h_d, d_d = model.forward_features(xb_d, eval_mode=True)
-                    hf_d = h_d.float()
-                    xc_d = (hf_d * torch.rsqrt((hf_d * hf_d).sum(dim=-1, keepdim=True) + 1.0e-6)).to(h_d.dtype)
-                    r_d = model.copy_head.evaluate_batch_blended(model.readout, xc_d, xb_d, yb_d, d_d, ro_d)
-                    for k_c in ("nll_sum", "vocab_nll_sum", "hit_nll_sum", "hit_vocab_nll_sum", "n_valid", "n_in_ctx", "g_sum"):
-                        acc_c[k_c] += r_d[k_c]
-                    acc_c["g_max"] = max(acc_c["g_max"], float(r_d["g_max"]))
-            nv, ni = max(1, int(acc_c["n_valid"])), max(1, int(acc_c["n_in_ctx"]))
-            copy_diag = {
-                "mean_g_t": round(acc_c["g_sum"] / nv, 5),
-                "max_g_t": round(acc_c["g_max"], 5),
-                "in_ctx_pct": round(100.0 * ni / nv, 3),
-                "vocab_only_ce": round(acc_c["vocab_nll_sum"] / nv, 6),
-                "blended_ce": round(acc_c["nll_sum"] / nv, 6),
-                "overall_copy_delta": round((acc_c["nll_sum"] - acc_c["vocab_nll_sum"]) / nv, 6),
-                "copy_hit_nll_savings": round((acc_c["hit_vocab_nll_sum"] - acc_c["hit_nll_sum"]) / ni, 6),
-                "copy_gate_bias": round(float(model.copy_head.copy_gate_bias.item()), 5),
-            }
-        gn_bal: dict[str, float] | None = None
-        if grad_ratio_hist:
-            n_g = float(len(grad_ratio_hist))
-            gn_bal = {
-                "embed_over_backbone_mean": round(sum(r["embed_over_backbone"] for r in grad_ratio_hist) / n_g, 5),
-                "embed_over_backbone_max": round(max(r["embed_over_backbone"] for r in grad_ratio_hist), 5),
-                "embed_over_backbone_last": round(grad_ratio_hist[-1]["embed_over_backbone"], 5),
-                "readout_over_backbone_mean": round(sum(r["readout_over_backbone"] for r in grad_ratio_hist) / n_g, 5),
-                "readout_over_backbone_last": round(grad_ratio_hist[-1]["readout_over_backbone"], 5),
-                "copy_over_backbone_mean": round(sum(r["copy_over_backbone"] for r in grad_ratio_hist) / n_g, 5),
-                "copy_over_backbone_last": round(grad_ratio_hist[-1]["copy_over_backbone"], 5),
-            }
+            copy_diag = collect_legacy_sr2a_copy_diag(model, x_v, y_v, eval_bsz, dev)
+        final_rep64k_ema85: dict[str, float] | None = None
+        official_10m_ema85: dict[str, float] | None = None
+        if ema85 is not None and tail_ema85_seeded:
+            model.eval()
+            final_rep64k_ema85 = _run_with_ema_weights_atg(model, ema85, lambda: _evaluate_atg_rep64k(model, model.prepare_eval_readout(), seq_len, eval_bsz))
+            official_10m_ema85 = _run_with_ema_weights_atg(model, ema85, lambda: _evaluate_atg_official_10m(model, model.prepare_eval_readout(), eval_cfg))
+            print(f"[{resolved_key}][FINAL EMA@85%] Rep64K={final_rep64k_ema85['ce']:.4f} Off10M={official_10m_ema85['ce']:.6f} top1={official_10m_ema85['top1']:.2f}%", flush=True)
         total_ef = round(float(tokens_seen) * float(gflops["total_gf"]) / 1.0e9, 5)
         summary: dict[str, Any] = {
             "run_key": resolved_key,
@@ -929,6 +981,14 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
             "sparse_table_step500_diag": step500_sparse_diag,
             "sparse_table_final_diag": model.sparse_table.inspect_stats() if model.sparse_table is not None else None,
             "split_sparse_gate_diag": split_gate_diag,
+            "canon_and_weight_rms_diag": collect_canon_and_weight_rms_diag(model, opt),
+            "g1_attn_gate_diag": g1_gate_diag,
+            "born_sharpness_diag": born_sharp_diag,
+            "resformer_v0_diag": collect_resformer_v0_diag(model),
+            "final_rep64k_ema85": final_rep64k_ema85,
+            "official_10m_ema85": official_10m_ema85,
+            "cwd_mask_step500_diag": cwd_step500_diag,
+            "cwd_mask_final_diag": cwd_final_diag,
             "tst_transition_trace": tst_trace if tst_trace else None,
         }
         logger.finalize(extra_summary=summary)
@@ -944,6 +1004,8 @@ def run_atg_sweep(rcfg: AtgSweepRunConfig) -> dict[str, Any]:
         return summary
     finally:
         ema.close()
+        if ema85 is not None:
+            ema85.close()
 
 
 def parse_args() -> argparse.Namespace:

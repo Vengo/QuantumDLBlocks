@@ -88,6 +88,9 @@ class Wave110CudaOptimConfig:
     wd_mode: str = "cautious"
     muon_wd: float = W110_OPT_MUON_WD
     head_wd: float = 0.0
+    phase_wd: float = 0.0
+    sparse_gate_wd: float = -1.0
+    use_update_cautious_wd: bool = False
     unitary_anchor_decay: float = 0.0
     grad_clip_norm: float = W110_OPT_GRAD_CLIP_NORM
     ema_horizon_tokens: int = W110_OPT_EMA_HORIZON_TOKENS
@@ -97,6 +100,11 @@ class Wave110CudaOptimConfig:
     rail_slow_beta: float = 0.98
     rail_fast_weight: float = 0.4385
     rail_engage_step: int = 64
+    muon_momentum: float = W110_OPT_MUON_MOMENTUM
+    adam_beta1: float = W110_OPT_ADAM_BETA1
+    adam_beta2: float = W110_OPT_ADAM_BETA2
+    adam_high_mom_dense_only: bool = True
+    dense_peak_lr_mult: float = 1.0
     allow_narrow_width_boost: bool = False
     sparse_gate_1x_lr: bool = False
 
@@ -123,6 +131,8 @@ def _classify_w110_cuda_param(name: str, shape: tuple[int, ...], all_names: set[
         return "real_unitary"
     if any(k in low for k in ("povm_theta", "lo_bias", "vac_proj", "lo_proj")):
         return "povm"
+    if any(k in low for k in ("canon_", "g1_attn_gate", "resformer_v0", "engram_proj_e", "sharpness_proj")):
+        return "canon"
     if "mudd_gate_" in low:
         return "mudd_gate"
     if name.endswith("_re") and (name[:-3] + "_im") in all_names and len(shape) in (2, 3):
@@ -146,19 +156,21 @@ def partition_wave110_cuda_params(model: nn.Module) -> dict[str, str]:
 
 
 def resolve_wave110_cuda_lrs(d_c: int, cfg: Wave110CudaOptimConfig) -> dict[str, float]:
-    """Compute width-scaled plateau LRs matching `resolve_wave109_effective_lrs` (optional narrow-width boost)."""
+    """Compute width-scaled plateau LRs matching `resolve_wave109_effective_lrs` (optional narrow-width boost & dense peak mult)."""
     d_eff = max(64, int(d_c)) if bool(cfg.allow_narrow_width_boost) else max(W110_OPT_BASE_WIDTH_REF, int(d_c))
     ws = math.sqrt(float(W110_OPT_BASE_WIDTH_REF) / float(d_eff))
+    dm = float(cfg.dense_peak_lr_mult)
     adam_base, beta_base = float(cfg.adam_lr), float(cfg.beta_lr)
     return {
         "width_scale": ws,
-        "muon_lr": float(cfg.muon_lr) * ws,
-        "phase": float(cfg.phase_lr) if float(cfg.phase_lr) > 0.0 else adam_base * W110_OPT_ADAM_PHASE_MULT,
-        "head_root": float(cfg.head_root_lr) if float(cfg.head_root_lr) > 0.0 else adam_base * W110_OPT_ADAM_HEAD_MULT * ws,
-        "head_fine": float(cfg.head_fine_lr) if float(cfg.head_fine_lr) > 0.0 else adam_base * W110_OPT_ADAM_HEAD_MULT * ws,
+        "muon_lr": float(cfg.muon_lr) * ws * dm,
+        "phase": (float(cfg.phase_lr) if float(cfg.phase_lr) > 0.0 else adam_base * W110_OPT_ADAM_PHASE_MULT) * dm,
+        "head_root": (float(cfg.head_root_lr) if float(cfg.head_root_lr) > 0.0 else adam_base * W110_OPT_ADAM_HEAD_MULT * ws) * dm,
+        "head_fine": (float(cfg.head_fine_lr) if float(cfg.head_fine_lr) > 0.0 else adam_base * W110_OPT_ADAM_HEAD_MULT * ws) * dm,
         "povm": adam_base * W110_OPT_ADAM_POVM_MULT,
+        "canon": adam_base,
         "mudd_gate": adam_base,
-        "scalar": adam_base * W110_OPT_ADAM_SCALAR_MULT,
+        "scalar": adam_base * W110_OPT_ADAM_SCALAR_MULT * dm,
         "beta": beta_base,
         "coinc": float(cfg.coinc_lr) if float(cfg.coinc_lr) > 0.0 else beta_base,
         "attn_gamma": float(cfg.attn_gamma_lr) if float(cfg.attn_gamma_lr) > 0.0 else beta_base,
@@ -353,7 +365,7 @@ class Wave110CudaRiemannianOptimizer:
         self.buckets = partition_wave110_cuda_params(model)
         if bool(self.cfg.sparse_gate_1x_lr):
             for k_n in list(self.buckets.keys()):
-                if k_n.startswith("sparse_table.gate_proj."):
+                if k_n.startswith("sparse_table.gate_proj"):
                     self.buckets[k_n] = "mudd_gate"
         self.lrs = resolve_wave110_cuda_lrs(d_c, self.cfg)
         self.named_params: dict[str, nn.Parameter] = {n: p for n, p in model.named_parameters() if p.requires_grad}
@@ -361,6 +373,9 @@ class Wave110CudaRiemannianOptimizer:
         self.step_count: int = 0
         self.copy_step_count: int = 0
         self.skipped_steps: int = 0
+        self._cwd_probe_active: bool = False
+        self._cwd_prev: dict[str, tuple[Tensor, Tensor]] = {}
+        self._cwd_acc: dict[str, dict[str, float]] = {}
         self.muon_buf: dict[str, Tensor] = {}
         self.muon_slow_buf: dict[str, Tensor] = {}
         self.adam_m: dict[str, Tensor] = {}
@@ -429,6 +444,43 @@ class Wave110CudaRiemannianOptimizer:
         for p in self.named_params.values():
             p.grad = None
 
+    def _probe_cwd_tensor(self, grp: str, name: str, p: Tensor, u: Tensor) -> None:
+        """Record exact CWD active-mask fraction, step-to-step flip rate, and update cosine alignment (CPU-backed)."""
+        if not self._cwd_probe_active:
+            return
+        pf, uf = p.float(), u.float()
+        mask = (pf * uf) > 0.0
+        n_el = float(mask.numel())
+        n_act = float(mask.sum().item())
+        acc = self._cwd_acc.setdefault(grp, {"act": 0.0, "el": 0.0, "flips": 0.0, "flip_el": 0.0, "dot": 0.0, "n1": 0.0, "n2": 0.0})
+        acc["act"] += n_act
+        acc["el"] += n_el
+        u_cpu = uf.to(torch.bfloat16).cpu()
+        m_cpu = mask.cpu()
+        prev = self._cwd_prev.get(name)
+        if prev is not None:
+            pm, pu = prev
+            acc["flips"] += float((m_cpu ^ pm).sum().item())
+            acc["flip_el"] += n_el
+            u1, u2 = u_cpu.float(), pu.float()
+            acc["dot"] += float((u1 * u2).sum().item())
+            acc["n1"] += float((u1 * u1).sum().item())
+            acc["n2"] += float((u2 * u2).sum().item())
+        self._cwd_prev[name] = (m_cpu, u_cpu)
+
+    def summarize_and_clear_cwd_probe(self) -> dict[str, dict[str, float]]:
+        """Finalize 2-step CWD mask diagnostics and release transient CPU probe buffers."""
+        out: dict[str, dict[str, float]] = {}
+        for grp, a in self._cwd_acc.items():
+            row: dict[str, float] = {"active_mask_frac": round(a["act"] / max(1.0, a["el"]), 5)}
+            if a["flip_el"] > 0.0:
+                row["mask_flip_rate"] = round(a["flips"] / max(1.0, a["flip_el"]), 5)
+                row["upd_cos_align"] = round(a["dot"] / max(1.0e-12, math.sqrt(a["n1"] * a["n2"])), 5)
+            out[grp] = row
+        self._cwd_prev.clear()
+        self._cwd_acc.clear()
+        return out
+
     @torch.no_grad()
     def step(
         self,
@@ -436,6 +488,7 @@ class Wave110CudaRiemannianOptimizer:
         lr_scales_5d: tuple[float, float, float, float, float] = (1.0, 1.0, 1.0, 1.0, 1.0),
         beta_mult: float = 1.0,
         copy_lr_mult: float | None = None,
+        capture_cwd_diag: bool = False,
     ) -> dict[str, float | bool]:
         """Run one clipped, single-sync `isfinite`-guarded Riemannian `StiefelMuon` + Foreach AdamW step."""
         grads = [p.grad for p in self.named_params.values() if p.grad is not None]
@@ -460,9 +513,12 @@ class Wave110CudaRiemannianOptimizer:
             self.copy_step_count += 1
         step_f = float(self.step_count)
         frac = min(1.0, step_f / float(W110_OPT_MUON_MOMENTUM_WARMUP))
-        mom = (1.0 - frac) * W110_OPT_MUON_MOMENTUM_INIT + frac * W110_OPT_MUON_MOMENTUM
+        mom = (1.0 - frac) * W110_OPT_MUON_MOMENTUM_INIT + frac * float(self.cfg.muon_momentum)
         s_muon, s_phase, s_head, s_povm, s_scalar = lr_scales_5d
 
+        self._cwd_probe_active = bool(capture_cwd_diag)
+        if self._cwd_probe_active:
+            self._cwd_acc.clear()
         lr_muon = self.lrs["muon_lr"] * float(lr_mult) * float(s_muon)
         lr_muon_copy = (self.lrs["muon_lr"] * float(copy_lr_mult) * float(s_muon)) if (copy_lr_mult is not None) else None
         copy_meta = (float(max(1, self.copy_step_count)), float(copy_lr_mult)) if (copy_lr_mult is not None and has_cp_g) else None
@@ -470,6 +526,7 @@ class Wave110CudaRiemannianOptimizer:
         self._step_complex_free(lr_muon, mom)
         self._step_real_muon(lr_muon, mom, lr_muon_copy=lr_muon_copy)
         self._step_adamw_foreach(step_f, float(lr_mult), (s_phase, s_head, s_povm, s_scalar), float(beta_mult), copy_meta=copy_meta)
+        self._cwd_probe_active = False
         return {"grad_norm": g_norm, "skipped": False}
 
     def _step_complex_unitary(self, lr_muon: float, mom: float) -> None:
@@ -651,8 +708,11 @@ class Wave110CudaRiemannianOptimizer:
                 m_o, n_o = int(p.size(-2)), int(p.size(-1))
                 lr_base = lr_muon_copy if (lr_muon_copy is not None and name.startswith("copy_head.")) else lr_muon
                 lr_step = lr_base * math.sqrt(max(1.0, float(m_o) / float(max(1, n_o))))
-                gate_t = self.muon_slow_buf[name] if twin else None
-                p.data.copy_(_apply_wd_step(p.data, ui[0] if n_sl == 0 else ui, lr_step, wd, wd_mode, gate_tensor=gate_t))
+                gate_t = None if bool(self.cfg.use_update_cautious_wd) else (self.muon_slow_buf[name] if twin else None)
+                u_eff = ui[0] if n_sl == 0 else ui
+                if self._cwd_probe_active and name.startswith("blocks."):
+                    self._probe_cwd_tensor("anvil2_free", name, p.data, u_eff if gate_t is None else gate_t)
+                p.data.copy_(_apply_wd_step(p.data, u_eff, lr_step, wd, wd_mode, gate_tensor=gate_t))
                 off += k_sz
 
     def _run_adamw_group(
@@ -661,17 +721,22 @@ class Wave110CudaRiemannianOptimizer:
         bkt: str,
         lr_f: float,
         wd_v: float,
-        bc_tuple: tuple[float, float],
+        step_f: float,
     ) -> None:
         if lr_f <= 0.0:
             return
-        b1, b2, eps = W110_OPT_ADAM_BETA1, W110_OPT_ADAM_BETA2, W110_OPT_ADAM_EPS
-        bc1, inv_s_bc2 = bc_tuple
+        use_base = bool(self.cfg.adam_high_mom_dense_only) and bkt in ("canon", "mudd_gate")
+        b1 = W110_OPT_ADAM_BETA1 if use_base else float(self.cfg.adam_beta1)
+        b2 = W110_OPT_ADAM_BETA2 if use_base else float(self.cfg.adam_beta2)
+        eps = W110_OPT_ADAM_EPS
+        bc1 = max(1.0 - (b1 ** step_f), 1.0e-12)
+        inv_s_bc2 = 1.0 / math.sqrt(max(1.0 - (b2 ** step_f), 1.0e-12))
         wd_mode = str(self.cfg.wd_mode)
-        ps, gs, ms, vs = [], [], [], []
+        act_ns, ps, gs, ms, vs = [], [], [], [], []
         for n in names:
             p = self.named_params[n]
             if p.grad is not None:
+                act_ns.append(n)
                 ps.append(p.data)
                 gs.append(p.grad.float())
                 ms.append(self.adam_m[n])
@@ -696,7 +761,9 @@ class Wave110CudaRiemannianOptimizer:
                 if p.dtype != torch.float32:
                     p.copy_((p.float() - step_sz * u).to(p.dtype))
         else:
-            for p, u in zip(ps, upds):
+            for nm, p, u in zip(act_ns, ps, upds):
+                if self._cwd_probe_active and bkt in ("head_root", "phase"):
+                    self._probe_cwd_tensor("w_vocab" if bkt == "head_root" else "phase", nm, p, u)
                 p.copy_(_apply_wd_step(p, u, step_sz, wd_v, wd_mode))
         if bkt == "phase":
             for p in ps:
@@ -711,40 +778,35 @@ class Wave110CudaRiemannianOptimizer:
         copy_meta: tuple[float, float] | None = None,
     ) -> None:
         s_phase, s_head, s_povm, s_scalar = scales
-        b1, b2 = W110_OPT_ADAM_BETA1, W110_OPT_ADAM_BETA2
-        bc1, bc2 = max(1.0 - (b1 ** step_f), 1.0e-12), max(1.0 - (b2 ** step_f), 1.0e-12)
-        bc_main = (bc1, 1.0 / math.sqrt(bc2))
         head_wd = float(self.cfg.head_wd)
+        phase_wd = float(self.cfg.phase_wd)
+        sg_wd = W110_OPT_MUON_WD if float(self.cfg.sparse_gate_wd) < 0.0 else float(self.cfg.sparse_gate_wd)
 
         base_map = {
-            "phase": (self.lrs["phase"] * s_phase, 0.0),
+            "phase": (self.lrs["phase"] * s_phase, phase_wd),
             "head_root": (self.lrs["head_root"] * s_head, head_wd),
             "head_fine": (self.lrs["head_fine"] * s_head, head_wd),
             "povm": (self.lrs["povm"] * s_povm, 0.0),
-            "mudd_gate": (self.lrs["mudd_gate"] * s_scalar, float(self.cfg.muon_wd)),
+            "canon": (self.lrs["canon"] * s_scalar, 0.0),
+            "mudd_gate": (self.lrs["mudd_gate"] * s_scalar, sg_wd),
             "scalar": (self.lrs["scalar"] * s_scalar, 0.0),
             "beta": (self.lrs["beta"] * beta_mult * s_scalar, 0.0),
             "coinc": (self.lrs["coinc"] * s_scalar, 0.0),
             "attn_gamma": (self.lrs["attn_gamma"] * s_scalar, 0.0),
         }
-        bc_copy: tuple[float, float] | None = None
-        if copy_meta is not None:
-            cs_f = copy_meta[0]
-            bc_copy = (max(1.0 - (b1 ** cs_f), 1.0e-12), 1.0 / math.sqrt(max(1.0 - (b2 ** cs_f), 1.0e-12)))
         for bkt, names in self._adam_by_bkt.items():
             lr_base, wd_v = base_map[bkt]
             if copy_meta is None:
-                self._run_adamw_group(names, bkt, lr_base * lr_mult, wd_v, bc_main)
+                self._run_adamw_group(names, bkt, lr_base * lr_mult, wd_v, step_f)
                 continue
             cp_names = [n for n in names if n.startswith("copy_head.")]
             if not cp_names:
-                self._run_adamw_group(names, bkt, lr_base * lr_mult, wd_v, bc_main)
+                self._run_adamw_group(names, bkt, lr_base * lr_mult, wd_v, step_f)
                 continue
             main_names = [n for n in names if not n.startswith("copy_head.")]
             if main_names:
-                self._run_adamw_group(main_names, bkt, lr_base * lr_mult, wd_v, bc_main)
-            assert bc_copy is not None
-            self._run_adamw_group(cp_names, bkt, lr_base * copy_meta[1], wd_v, bc_copy)
+                self._run_adamw_group(main_names, bkt, lr_base * lr_mult, wd_v, step_f)
+            self._run_adamw_group(cp_names, bkt, lr_base * copy_meta[1], wd_v, copy_meta[0])
 
 
 # ==============================================================================

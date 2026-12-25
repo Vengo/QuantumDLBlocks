@@ -104,8 +104,9 @@ def _flat_vocab_probs_chunk(
     d_c: Tensor,
     gamma_c: Tensor,
     povm_w: Tensor,
+    g_sh: Tensor | None = None,
 ) -> Tensor:
-    """Compute exact full-vocab `(N_c, V_valid)` `S2` (`u^8`) probabilities (`0` `exp`)."""
+    """Compute exact full-vocab `(N_c, V_valid)` `S2` (`u^8`) probabilities (`0` `exp`, optional `γ(h)` sharpness)."""
     r_raw = torch.mm(z_c, w_t).float()
     r_eff = r_raw + gamma_c * (r_raw * r_raw * r_raw)
     u = 1.0 + W110_CUDA_SINGLE_FOCK_SCALE * (s_c.unsqueeze(-1) * r_eff - d_c.unsqueeze(-1))
@@ -118,7 +119,12 @@ def _flat_vocab_probs_chunk(
     iu2 = inv_u * inv_u
     iu4 = iu2 * iu2
     iu8 = iu4 * iu4
-    intens = povm_w.unsqueeze(0) * (u4 * u4) + W110_CUDA_HOMODYNE_FLOOR * iu8.unsqueeze(-1)
+    s2_s = povm_w.unsqueeze(0) * (u4 * u4)
+    if g_sh is not None:
+        q_s = s2_s / (iu8.unsqueeze(-1) + s2_s)
+        intens = s2_s * (1.0 + g_sh.float().unsqueeze(-1) * q_s) + W110_CUDA_HOMODYNE_FLOOR * iu8.unsqueeze(-1)
+    else:
+        intens = s2_s + W110_CUDA_HOMODYNE_FLOOR * iu8.unsqueeze(-1)
     z_v = torch.maximum(intens.sum(dim=-1, keepdim=True), intens.new_full((), W110_CUDA_SAFE_DIV_FLOOR))
     return intens / z_v
 

@@ -23,6 +23,12 @@ from qdlblocks.kernels.atg_real_born_triton import (
     triton_real_born_attn_unnorm,
 )
 from qdlblocks.layers.atg_pass7_modules import AtgRealGQAProj, AtgUncappedSplitGatedSparseTable
+from qdlblocks.layers.atg_pass9_modules import (
+    SR9_ENGRAM_INJECT_AFTER_LAYER,
+    AtgEngramL2FourOrderSparseTable,
+    forward_tst_s2_cplm_blended_loss,
+)
+from qdlblocks.layers.atg_pass15_modules import AtgEngram3DepthFullProjSparseTable
 from qdlblocks.layers.option26_homodyne_plus import (
     OP26_HPLUS_SLICE_TOKENS,
     _FastS2FlatCEFn,
@@ -146,10 +152,21 @@ def _profile_atg_timed_step(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dic
 
     doc_ids = torch.cumsum((xb == int(cfg.bos_token_id)).to(torch.int32), dim=1)
     x0 = model._readin_forward(xb, doc_ids, False)
+    eng_l2: tuple[Tensor, ...] | None = None
     if sp_tbl is not None:
-        x0 = x0 + (sp_tbl(xb, doc_ids, eval_mode=False, x0_base=x0) if hasattr(sp_tbl, "gate_proj") else sp_tbl(xb, doc_ids, eval_mode=False))
-        if getattr(sp_tbl, "opt_mode", "") == "raw_sgd":
-            x0 = complex_rms_norm_torch(x0)
+        if isinstance(sp_tbl, AtgEngram3DepthFullProjSparseTable):
+            r_bi, r_tri, r_4g, r_sk = sp_tbl.gather_four_orders(xb, doc_ids, eval_mode=False)
+            sp_x0, _ = sp_tbl.build_x0_engram3d(r_bi, x0, doc_ids)
+            x0 = complex_rms_norm_torch(x0 + sp_x0)
+            eng_l2 = (r_tri, r_4g, r_sk)
+        elif isinstance(sp_tbl, AtgEngramL2FourOrderSparseTable):
+            r_bi, r_tri, r_4g, r_sk = sp_tbl.gather_four_orders(xb, doc_ids, eval_mode=False)
+            x0 = complex_rms_norm_torch(x0 + sp_tbl.build_x0_injection(r_bi, r_tri, x0))
+            eng_l2 = (r_4g, r_sk)
+        else:
+            x0 = x0 + (sp_tbl(xb, doc_ids, eval_mode=False, x0_base=x0) if hasattr(sp_tbl, "gate_proj") else sp_tbl(xb, doc_ids, eval_mode=False))
+            if getattr(sp_tbl, "opt_mode", "") == "raw_sgd":
+                x0 = complex_rms_norm_torch(x0)
     dt = x0.dtype
     ves = [model._ve_forward(model.ve_banks[str(i)], xb, False) for i in range(len(model.ve_banks))]
     win_sched = resolve_w110_window_schedule(cfg.num_layers, cfg.window_size, cfg.window_pattern)
@@ -170,6 +187,7 @@ def _profile_atg_timed_step(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dic
     e_readin.record()
 
     x, n_tot, n_half, enc_states = x0, int(cfg.num_layers), int(cfg.num_layers) // 2, []
+    v0_ctx: Tensor | None = None
     prior_states: list[Tensor] = [x0]
     mudd_skips = getattr(model, "mudd_skips", None)
     layer_ev: list[tuple[Any, Any, Any, Any]] = []
@@ -187,11 +205,19 @@ def _profile_atg_timed_step(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dic
         ew_pre.record()
         ve_l = ves[idx_l_i] if idx_l_i < len(ves) else (ves[n_tot - 1 - idx_l_i] if (n_tot - 1 - idx_l_i) < len(ves) else None)
         blk = model.blocks[str(idx_l_i)]
-        x = blk.forward_attn_stage(x, x0, (cos_4d, sin_4d, doc_run, ve_l), (win_sched[idx_l_i], float(cfg.resid_scale)))
+        if getattr(blk, "export_v0_ctx", False):
+            x, v0_ctx = blk.forward_attn_stage(x, x0, (cos_4d, sin_4d, doc_run, ve_l), (win_sched[idx_l_i], float(cfg.resid_scale)))
+        else:
+            x = blk.forward_attn_stage(x, x0, (cos_4d, sin_4d, doc_run, ve_l), (win_sched[idx_l_i], float(cfg.resid_scale)), v0_ctx=v0_ctx)
         ea1.record()
         x = blk._apply_compact_wy_damped(x, doc_run)
         ew1.record()
-        x = blk.forward_mlp_stage(x, float(cfg.resid_scale))
+        x = blk.forward_mlp_stage(x, float(cfg.resid_scale), doc_ids=doc_run)
+        if eng_l2 is not None and idx_l_i == min(SR9_ENGRAM_INJECT_AFTER_LAYER, max(0, n_tot - 2)):
+            if isinstance(sp_tbl, AtgEngram3DepthFullProjSparseTable):
+                x, _ = sp_tbl.inject_l2_engram3d(x, eng_l2[2], doc_run)
+            elif isinstance(sp_tbl, AtgEngramL2FourOrderSparseTable):
+                x = sp_tbl.inject_l2(x, eng_l2[0], eng_l2[1], doc_ids=doc_run)
         em1.record()
         if idx_l_i < n_half:
             enc_states.append(x)
@@ -199,12 +225,19 @@ def _profile_atg_timed_step(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dic
             prior_states.append(x)
         layer_ev.append((ea0, ew_pre, ea1, (ew1, em1)))
 
+    if eng_l2 is not None and isinstance(sp_tbl, AtgEngram3DepthFullProjSparseTable):
+        x, _ = sp_tbl.inject_l7_engram3d(x, eng_l2[0], eng_l2[1], doc_run)
     h_ri = complex_rms_norm_torch(x)
     hf = h_ri.float()
     xc_norm = (hf * torch.rsqrt((hf * hf).sum(dim=-1, keepdim=True) + W110_CUDA_NORM_EPS)).to(h_ri.dtype)
     if is_s2:
-        y_p1, y_p2 = slice_tst_s2_causal_targets(yb, doc_ids, int(getattr(model, "tst_s2_offset", 0)))
-        loss = 0.5 * (model.readout.forward_loss(xc_norm, y_p1, eval_mode=False) + model.readout.forward_loss(model.mtp_unitary(xc_norm), y_p2, eval_mode=False))
+        off_s2 = int(getattr(model, "tst_s2_offset", 0))
+        y_p1, y_p2 = slice_tst_s2_causal_targets(yb, doc_ids, off_s2)
+        if str(cfg.arm) == "sr9b_tst_s2_active_cplm" and getattr(model, "copy_head", None) is not None:
+            l_p1 = forward_tst_s2_cplm_blended_loss(model.copy_head, model.readout, xc_norm, (xb, y_p1, doc_ids, off_s2))
+        else:
+            l_p1 = model.readout.forward_loss(xc_norm, y_p1, eval_mode=False)
+        loss = 0.5 * (l_p1 + model.readout.forward_loss(model.mtp_unitary(xc_norm), y_p2, eval_mode=False))
     elif getattr(model, "copy_head", None) is not None:
         loss = model.copy_head.forward_blended_loss(model.readout, xc_norm, xb, yb, doc_ids, eval_mode=False)
     else:
@@ -472,8 +505,38 @@ def measure_qk_grad_norms(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dict[
             row_s["hadamard_alpha_grad_mean"] = round(sum(a_ns) / len(a_ns), 6)
         if bv_ns:
             row_s["bilinear_v_gamma_grad_mean"] = round(sum(bv_ns) / len(bv_ns), 6)
+        for sk in ("canon_a", "canon_bq", "canon_bk", "canon_bv", "canon_c"):
+            vals = [float(getattr(model.blocks[str(i)], sk).weight.grad.float().norm().item()) for i in range(int(model.cfg.num_layers)) if getattr(model.blocks[str(i)], sk, None) is not None and getattr(model.blocks[str(i)], sk).weight.grad is not None]
+            if vals:
+                row_s[f"{sk}_grad_mean"] = round(sum(vals) / len(vals), 6)
+        cd_ns = [float(model.blocks[str(i)].mlp.canon_d.weight.grad.float().norm().item()) for i in range(int(model.cfg.num_layers)) if getattr(model.blocks[str(i)].mlp, "canon_d", None) is not None and model.blocks[str(i)].mlp.canon_d.weight.grad is not None]
+        if cd_ns:
+            row_s["canon_d_grad_mean"] = round(sum(cd_ns) / len(cd_ns), 6)
+        for gk in ("w1", "w2", "bias"):
+            gv = [float(getattr(model.blocks[str(i)].g1_attn_gate, gk).grad.float().norm().item()) for i in range(int(model.cfg.num_layers)) if getattr(model.blocks[str(i)], "g1_attn_gate", None) is not None and getattr(model.blocks[str(i)].g1_attn_gate, gk).grad is not None]
+            if gv:
+                row_s[f"g1_{gk}_grad_mean"] = round(sum(gv) / len(gv), 6)
+        rf_ns = [float(model.blocks[str(i)].resformer_v0_logit.grad.float().norm().item()) for i in range(int(model.cfg.num_layers)) if getattr(model.blocks[str(i)], "resformer_v0_logit", None) is not None and model.blocks[str(i)].resformer_v0_logit.grad is not None]
+        if rf_ns:
+            row_s["resformer_v0_grad_mean"] = round(sum(rf_ns) / len(rf_ns), 6)
+        ro_sp = getattr(getattr(model, "readout", None), "sharpness_proj", None)
+        if ro_sp is not None and ro_sp.weight.grad is not None:
+            row_s["sharpness_w_grad"] = round(float(ro_sp.weight.grad.float().norm().item()), 6)
+            row_s["sharpness_b_grad"] = round(float(ro_sp.bias.grad.float().norm().item()), 6)
+        sp_t = getattr(model, "sparse_table", None)
+        if sp_t is not None and getattr(sp_t, "engram_proj_e0", None) is not None:
+            for en_k in ("engram_proj_e0", "engram_proj_e2", "engram_proj_e7"):
+                p_e = getattr(sp_t, en_k).weight
+                if p_e.grad is not None:
+                    row_s[f"{en_k}_grad"] = round(float(p_e.grad.float().norm().item()), 6)
         cp_h = getattr(model, "copy_head", None)
         if cp_h is not None:
+            for ck_nm in ("canon_cq", "canon_ck"):
+                cm = getattr(cp_h, ck_nm, None)
+                if cm is not None and cm.weight.grad is not None:
+                    row_s[f"{ck_nm}_grad"] = round(float(cm.weight.grad.float().norm().item()), 6)
+            if getattr(cp_h, "walsh_a_raw", None) is not None and cp_h.walsh_a_raw.grad is not None:
+                row_s["walsh_a_grad"] = round(float(cp_h.walsh_a_raw.grad.float().norm().item()), 6)
             if cp_h.copy_gate_bias.grad is not None:
                 row_s["copy_gate_bias_grad"] = round(float(cp_h.copy_gate_bias.grad.float().norm().item()), 6)
             cs_b = getattr(cp_h, "copy_split_bias", None)
@@ -487,7 +550,20 @@ def measure_qk_grad_norms(model: Any, opt: Any, xb: Tensor, yb: Tensor) -> dict[
                 row_s["copy_k_grad_norm"] = round(float(k_p.grad.float().norm().item()), 6)
         sp_t = getattr(model, "sparse_table", None)
         if sp_t is not None:
-            if isinstance(sp_t, AtgUncappedSplitGatedSparseTable):
+            if isinstance(sp_t, AtgEngramL2FourOrderSparseTable):
+                for nm_l in ("bi", "tri", "4g", "skip"):
+                    lp = getattr(sp_t, f"in_lambda_{nm_l}")
+                    if lp.grad is not None:
+                        row_s[f"sparse_in_lambda_{nm_l}_grad"] = round(float(lp.grad.abs().item()), 6)
+                if sp_t.gate_proj_x0.weight.grad is not None:
+                    row_s["sparse_gate_x0_w_grad"] = round(float(sp_t.gate_proj_x0.weight.grad.float().norm().item()), 6)
+                if sp_t.gate_proj_l2.weight.grad is not None:
+                    row_s["sparse_gate_l2_w_grad"] = round(float(sp_t.gate_proj_l2.weight.grad.float().norm().item()), 6)
+                if getattr(sp_t, "canon_e0", None) is not None and sp_t.canon_e0.weight.grad is not None:
+                    row_s["canon_e0_grad_norm"] = round(float(sp_t.canon_e0.weight.grad.float().norm().item()), 6)
+                if getattr(sp_t, "canon_e", None) is not None and sp_t.canon_e.weight.grad is not None:
+                    row_s["canon_e_grad_norm"] = round(float(sp_t.canon_e.weight.grad.float().norm().item()), 6)
+            elif isinstance(sp_t, AtgUncappedSplitGatedSparseTable):
                 if sp_t.in_lambda_bi.grad is not None:
                     row_s["sparse_in_lambda_bi_grad"] = round(float(sp_t.in_lambda_bi.grad.abs().item()), 6)
                 if sp_t.in_lambda_tri.grad is not None:
